@@ -146,9 +146,13 @@ struct RemoteView: View {
     /// LAN-discovered devices with no relay twin: still online
     /// devices, shown in the same list instead of a second section.
     private var lanOnlyDevices: [LANManager.Device] {
-        let relayIds = Set(session.devices.map(\.id))
-        return lan.discovered.filter {
-            $0.deviceId == nil || !relayIds.contains($0.deviceId!)
+        // A LAN twin merges into its relay card: matched by
+        // device_id, or by unique kind+name when the id changed
+        // (client update / re-registration) — never shown twice.
+        lan.discovered.filter { lanDevice in
+            !session.devices.contains {
+                lanMatch(for: $0)?.id == lanDevice.id
+            }
         }
     }
 
@@ -365,14 +369,30 @@ struct RemoteView: View {
         .yangGlassID("lan-" + device.id, in: glassNamespace)
     }
 
-    /// LAN-discovered twin of a relay device, matched by the
-    /// device_id in its Bonjour TXT record.
+    /// LAN-discovered twin of a relay device: device_id in its
+    /// Bonjour TXT record first; if that id is stale/missing,
+    /// fall back to a unique kind+name match so the same machine
+    /// never appears as two cards (LAN + relay).
     private func lanMatch(
         for device: RemoteSession.Device
     ) -> LANManager.Device? {
-        lan.discovered.first {
+        if let byId = lan.discovered.first(where: {
             $0.deviceId != nil && $0.deviceId == device.id
+        }) { return byId }
+        let name = device.name.trimmingCharacters(
+            in: .whitespaces).lowercased()
+        let relayTwins = session.devices.filter {
+            $0.kind == device.kind
+                && $0.name.trimmingCharacters(
+                    in: .whitespaces).lowercased() == name
         }
+        guard relayTwins.count == 1 else { return nil }
+        let lanTwins = lan.discovered.filter {
+            $0.kind == device.kind
+                && $0.name.trimmingCharacters(
+                    in: .whitespaces).lowercased() == name
+        }
+        return lanTwins.count == 1 ? lanTwins.first : nil
     }
 
     private func deviceSubtitle(_ device: RemoteSession.Device) -> String {
@@ -1190,16 +1210,28 @@ private struct RemoteViewer: View {
                         .position(x: display.midX, y: display.midY)
                 }
                 if !isAndroid, session.frame != nil {
-                    Image(systemName: "cursorarrow")
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.8), radius: 2)
-                        .position(
-                            x: display.minX
-                                + cursorPos.x * display.width,
-                            y: display.minY
-                                + cursorPos.y * display.height)
-                        .allowsHitTesting(false)
+                    // Hand-drawn cursor, not the SF symbol: the
+                    // symbol was centred on cursorPos, so its
+                    // tip sat up-left of the click point and
+                    // clicks landed at the cursor's body/bottom
+                    // (2026-12-18). Here the tip is at (1, 1)
+                    // in a 16x22 frame, so offsetting the frame
+                    // centre by (+7, +10) puts the tip exactly
+                    // on cursorPos -- what you point at is what
+                    // gets clicked.
+                    ZStack {
+                        RemoteCursorIcon().fill(.white)
+                        RemoteCursorIcon()
+                            .stroke(.black, lineWidth: 1.2)
+                    }
+                    .frame(width: 16, height: 22)
+                    .shadow(color: .black.opacity(0.8), radius: 2)
+                    .position(
+                        x: display.minX
+                            + cursorPos.x * display.width + 7,
+                        y: display.minY
+                            + cursorPos.y * display.height + 10)
+                    .allowsHitTesting(false)
                 }
                 if session.frame == nil {
                     VStack(spacing: 12) {
@@ -1324,7 +1356,7 @@ private struct RemoteViewer: View {
                 // pointer (1.4x), wherever the finger is.
                 moveCursor(
                     dx: point.x - last.x, dy: point.y - last.y,
-                    fitted: fitted)
+                    display: display, fitted: fitted)
             },
             onPanEnded: { point in
                 panLast = nil
@@ -1478,13 +1510,16 @@ private struct RemoteViewer: View {
     }
 
     private func moveCursor(dx: CGFloat, dy: CGFloat,
-                            fitted: CGRect) {
-        guard fitted.width > 0, fitted.height > 0 else { return }
+                            display: CGRect, fitted: CGRect) {
+        // Divide by the displayed (zoomed) picture size, not
+        // the fitted size, so the tip tracks the finger at
+        // the same rate at every zoom level.
+        guard display.width > 0, display.height > 0 else { return }
         cursorPos = (
             x: min(1, max(0, cursorPos.x
-                + Double(dx / fitted.width) * 1.4)),
+                + Double(dx / display.width) * 1.4)),
             y: min(1, max(0, cursorPos.y
-                + Double(dy / fitted.height) * 1.4)))
+                + Double(dy / display.height) * 1.4)))
         if Date().timeIntervalSince(lastMoveAt) > 0.016 {
             lastMoveAt = Date()
             session.mouse("mouse_move", x: cursorPos.x,
@@ -1544,6 +1579,32 @@ private struct WindowsGridIcon: Shape {
                                        height: radius))
             }
         }
+        return path
+    }
+}
+
+/// Remote pointer arrow with known geometry: tip at (1, 1)
+/// inside a 16x22 frame, tail bottom-right, like the real
+/// Windows cursor. Drawn (not an SF symbol) so the tip can
+/// be aligned exactly on the click coordinate.
+private struct RemoteCursorIcon: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + 1,
+                              y: rect.minY + 1))
+        path.addLine(to: CGPoint(x: rect.minX + 1,
+                                 y: rect.minY + 17.5))
+        path.addLine(to: CGPoint(x: rect.minX + 5.2,
+                                 y: rect.minY + 13.6))
+        path.addLine(to: CGPoint(x: rect.minX + 7.8,
+                                 y: rect.minY + 20.5))
+        path.addLine(to: CGPoint(x: rect.minX + 10.6,
+                                 y: rect.minY + 19.3))
+        path.addLine(to: CGPoint(x: rect.minX + 8.1,
+                                 y: rect.minY + 12.6))
+        path.addLine(to: CGPoint(x: rect.minX + 14.5,
+                                 y: rect.minY + 12.6))
+        path.closeSubpath()
         return path
     }
 }

@@ -43,6 +43,34 @@ final class RemoteSession: NSObject, ObservableObject {
         }
     }
 
+    /// One physical machine can register twice (old + new client
+    /// instance, or a device_id change after an update): same
+    /// kind + name + screen collapses to one card, preferring the
+    /// LAN-reachable / actively sharing / latest registration.
+    static func deduped(_ list: [Device]) -> [Device] {
+        var order: [String] = []
+        var best: [String: (index: Int, device: Device)] = [:]
+        for (index, device) in list.enumerated() {
+            let key = device.kind + "|" + device.name
+                .trimmingCharacters(in: .whitespaces).lowercased()
+                + "|\(device.screenW ?? 0)x\(device.screenH ?? 0)"
+            func score(_ d: Device, _ i: Int) -> Int {
+                (d.sameNetwork ? 8 : 0) + (d.busy ? 4 : 0)
+                    + (d.standby ? 0 : 2) + (i > 0 ? 1 : 0)
+            }
+            if let current = best[key] {
+                if score(device, index) >= score(current.device,
+                                                 current.index) {
+                    best[key] = (index, device)
+                }
+            } else {
+                order.append(key)
+                best[key] = (index, device)
+            }
+        }
+        return order.compactMap { best[$0]?.device }
+    }
+
     enum Mode { case relay, lan }
 
     /// Android LAN handshake stage; failures before `awaitingConsent`
@@ -618,7 +646,7 @@ final class RemoteSession: NSObject, ObservableObject {
             relayOnline = true
             retriedAuth = false
             let raw = object["devices"] as? [[String: Any]] ?? []
-            devices = raw.compactMap { item in
+            devices = Self.deduped(raw.compactMap { item in
                 guard let id = item["device_id"] as? String
                 else { return nil }
                 let screen = item["screen"] as? [String: Any]
@@ -631,7 +659,7 @@ final class RemoteSession: NSObject, ObservableObject {
                     busy: item["busy"] as? Bool == true,
                     standby: item["standby"] as? Bool == true,
                     sameNetwork: item["same_network"] as? Bool == true)
-            }
+            })
             // A failed LAN direct lands here: connect to the same
             // device through the relay as soon as it is listed.
             if let pending = pendingFallbackId,

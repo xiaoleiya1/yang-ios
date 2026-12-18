@@ -40,6 +40,13 @@ final class PhotoBackupManager: ObservableObject {
     }
 
     private var entries: [String: Entry] = [:]
+    // Backup route snapshot for the current run, from
+    // /api/storage/settings + /status: target pc/both uploads
+    // LAN-direct to the PC first, server relay only as fallback.
+    private var routeTarget = "server"
+    private var routeLanURL: String?
+    private var routeLanToken: String?
+    private var routePCOnline = false
     private var cancelRequested = false
     private var sincePersist = 0
 
@@ -173,6 +180,7 @@ final class PhotoBackupManager: ObservableObject {
             await refresh()
             return
         }
+        await fetchRoute()
         var failed = 0
         for asset in pending {
             if cancelRequested {
@@ -224,6 +232,39 @@ final class PhotoBackupManager: ObservableObject {
         if cancelRequested { throw CancellationError() }
         let hash = SHA256.hash(data: data)
             .map { String(format: "%02x", $0) }.joined()
+        if routeTarget == "pc" || routeTarget == "both" {
+            var onPC = false
+            if routePCOnline, let lanURL = routeLanURL,
+               let lanToken = routeLanToken {
+                onPC = (try? await lanUpload(
+                    data: data, filename: filename, hash: hash,
+                    asset: asset, base: lanURL, token: lanToken)) != nil
+                if onPC {
+                    YangAPI.diag("album_backup_lan", filename)
+                }
+            }
+            if !onPC {
+                // PC offline / not same Wi-Fi: server relay queue,
+                // PC pulls it when it comes online, relay deleted
+                // after hash ack (target=pc).
+                try await relayUpload(data: data, filename: filename,
+                                      hash: hash, asset: asset)
+                YangAPI.diag("album_backup_relay", filename)
+            }
+            if routeTarget == "pc" {
+                entries[asset.localIdentifier] = Entry(
+                    hash: hash,
+                    modified: asset.modificationDate?
+                        .timeIntervalSince1970 ?? 0)
+                sincePersist += 1
+                if sincePersist >= 20 {
+                    sincePersist = 0
+                    persist()
+                }
+                return
+            }
+            // both: fall through to the server copy below.
+        }
         // Dedup check first: a reinstall / duplicate photo costs
         // no upload bandwidth.
         let check = try await YangAPI.json(
@@ -274,6 +315,133 @@ final class PhotoBackupManager: ObservableObject {
         }
         // backed is recounted by refresh() at the end;
         // incrementing here double-counted re-backed edits.
+    }
+
+    private func fetchRoute() async {
+        routeTarget = "server"
+        routeLanURL = nil
+        routeLanToken = nil
+        routePCOnline = false
+        if let object = try? await YangAPI.json(
+            "/api/storage/settings", authorized: true) {
+            let dict = StorageParse.merged(object)
+            if let raw = StorageParse.string(dict, ["target"]) {
+                routeTarget = StorageView.normalizedTarget(raw)
+            }
+        }
+        if routeTarget != "server",
+           let object = try? await YangAPI.json(
+               "/api/storage/status", authorized: true) {
+            let status = StorageStatus.parse(object)
+            routePCOnline = status.online == true
+            routeLanURL = status.lanURL
+            routeLanToken = status.lanToken
+        }
+        YangAPI.diag("album_backup_route",
+                     routeTarget + (routePCOnline ? " pc-online" : ""))
+    }
+
+    private func albumRel(_ asset: PHAsset, _ filename: String) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM"
+        let month = formatter.string(
+            from: asset.creationDate ?? Date())
+        return "iPhone/\(month)/\(filename)"
+    }
+
+    /// Chunked LAN-direct upload to the PC storage node (:8772),
+    /// same protocol the Windows client serves. Throws on any
+    /// failure so the caller falls back to the server relay.
+    private func lanUpload(data: Data, filename: String, hash: String,
+                           asset: PHAsset, base: String,
+                           token: String) async throws {
+        func request(_ path: String, body: Data?,
+                     json: Bool = false) async throws -> [String: Any] {
+            guard let url = URL(string: base + path) else {
+                throw YangAPI.APIError(message: "局域网地址无效")
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue(token, forHTTPHeaderField: "X-Yang-Key")
+            req.timeoutInterval = 30
+            if json {
+                req.setValue("application/json",
+                             forHTTPHeaderField: "Content-Type")
+            }
+            req.httpBody = body
+            let (respData, response) = try await URLSession.shared
+                .data(for: req)
+            guard (response as? HTTPURLResponse)?.statusCode == 200
+            else {
+                throw YangAPI.APIError(message: "局域网直传失败")
+            }
+            return (try? JSONSerialization.jsonObject(with: respData))
+                as? [String: Any] ?? [:]
+        }
+        let initBody = try JSONSerialization.data(withJSONObject: [
+            "name": albumRel(asset, filename), "size": data.count,
+            "sha256": hash, "kind": "album",
+        ])
+        let initResp = try await request("/upload/init",
+                                         body: initBody, json: true)
+        guard let id = initResp["id"] as? String else {
+            throw YangAPI.APIError(message: "局域网直传失败")
+        }
+        let chunkSize = (initResp["chunk_size"] as? NSNumber)?
+            .intValue ?? (1 << 20)
+        let received = Set((initResp["received"] as? [NSNumber] ?? [])
+            .map { $0.intValue })
+        let chunks = data.isEmpty ? 0
+            : (data.count + chunkSize - 1) / chunkSize
+        for index in 0..<chunks where !received.contains(index) {
+            if cancelRequested { throw CancellationError() }
+            let start = index * chunkSize
+            let end = min(start + chunkSize, data.count)
+            _ = try await request(
+                "/upload/chunk?id=\(id)&index=\(index)",
+                body: data.subdata(in: start..<end))
+        }
+        _ = try await request("/upload/complete",
+                              body: try JSONSerialization.data(
+                                  withJSONObject: ["id": id]),
+                              json: true)
+    }
+
+    /// Server relay upload (target=pc/both, PC unreachable):
+    /// chunked into /api/storage/upload/*, PC pulls + acks.
+    private func relayUpload(data: Data, filename: String, hash: String,
+                             asset: PHAsset) async throws {
+        let initResp = try await YangAPI.json(
+            "/api/storage/upload/init", method: "POST",
+            body: ["name": filename,
+                   "rel_path": "相册/" + albumRel(asset, filename),
+                   "size": data.count, "sha256": hash,
+                   "kind": "album"],
+            authorized: true)
+        guard let id = (initResp["upload_id"] as? String)
+                ?? (initResp["job_id"] as? String)
+                ?? (initResp["id"] as? String) else {
+            throw YangAPI.APIError(message: "中转上传失败")
+        }
+        let chunkSize = 1 << 20
+        let chunks = data.isEmpty ? 0
+            : (data.count + chunkSize - 1) / chunkSize
+        for index in 0..<chunks {
+            if cancelRequested { throw CancellationError() }
+            let start = index * chunkSize
+            let end = min(start + chunkSize, data.count)
+            var req = YangAPI.request(
+                "/api/storage/upload/chunk?id=\(id)&index=\(index)",
+                method: "POST", authorized: true)
+            req.setValue("application/octet-stream",
+                         forHTTPHeaderField: "Content-Type")
+            req.httpBody = data.subdata(in: start..<end)
+            req.timeoutInterval = 120
+            _ = try await YangAPI.data(req)
+        }
+        _ = try await YangAPI.json(
+            "/api/storage/upload/complete", method: "POST",
+            body: ["id": id], authorized: true)
     }
 
     /// Delete locally only what the server confirms it holds.

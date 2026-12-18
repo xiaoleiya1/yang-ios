@@ -667,7 +667,38 @@ struct StorageStatus {
     var serverUsed: Double?
 
     static func parse(_ object: [String: Any]) -> StorageStatus {
-        let dict = StorageParse.merged(object)
+        var dict = StorageParse.merged(object)
+        // Server shape: {pc:{online,name,storage:{lan_url,...}},
+        // pcs:[...], pc_storage:{...}, queue:{pending_pc}}.
+        // Flatten the storage nest + queue, and when no PC is
+        // bound yet (pc == null) fall back to the online PC with
+        // the largest disk instead of showing 状态未知.
+        var pcDict = object["pc"] as? [String: Any]
+        if pcDict == nil, let pcs = object["pcs"] as? [[String: Any]] {
+            pcDict = pcs.filter {
+                ($0["online"] as? Bool) == true
+            }.max {
+                let a = (($0["storage"] as? [String: Any])?["total"]
+                         as? NSNumber)?.doubleValue ?? 0
+                let b = (($1["storage"] as? [String: Any])?["total"]
+                         as? NSNumber)?.doubleValue ?? 0
+                return a < b
+            }
+        }
+        if let pcDict {
+            for (k, v) in pcDict { dict[k] = v }
+            if let storage = pcDict["storage"] as? [String: Any] {
+                for (k, v) in storage { dict[k] = v }
+            }
+        }
+        if let storage = object["pc_storage"] as? [String: Any],
+           !storage.isEmpty {
+            for (k, v) in storage { dict[k] = v }
+        }
+        if let queue = object["queue"] as? [String: Any] {
+            dict["queue_count"] = queue["pending_pc"]
+                ?? queue["pending"] ?? queue["total"]
+        }
         var status = StorageStatus()
         status.online = StorageParse.bool(
             dict, ["pc_online", "computer_online", "windows_online",
