@@ -452,6 +452,7 @@ struct YangWidgetBundle: WidgetBundle {
         YangGreetingWidget() // 时间天气卡
         YangWidget()         // 通知卡
         YangServerWidget()   // 服务器卡
+        YangAndroidWidget()  // 安卓备用机卡
         // Re-registered: removing these kinds in 2.6 left
         // already-placed desktop widgets blank/occluded.
         YangClockWidget()

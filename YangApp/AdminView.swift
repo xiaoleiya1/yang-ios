@@ -285,6 +285,7 @@ struct AdminView: View {
     private static let homeCards: [(String, String, String)] = [
         ("greeting", "时间天气", "clock.fill"),
         ("notifications", "通知", "bell.fill"),
+        ("android", "安卓备用机", "smartphone"),
         ("server", "服务器", "server.rack"),
     ]
 

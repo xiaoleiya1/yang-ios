@@ -17,6 +17,7 @@ import UIKit
 enum PendingRemoteNotification {
     static var nid: String?
     static var pkg: String?
+    static var autoConnect = false
 }
 
 struct RemoteView: View {
@@ -156,8 +157,11 @@ struct RemoteView: View {
     /// picture and ask the phone to replay the original
     /// notification's tap so it jumps into the app/chat.
     private func openPendingNotification() {
-        guard unlocked == true,
-              let nid = PendingRemoteNotification.nid else { return }
+        guard unlocked == true else { return }
+        let nid = PendingRemoteNotification.nid
+        guard nid != nil
+                || PendingRemoteNotification.autoConnect
+        else { return }
         if session.connected == nil,
            session.connectingName == nil {
             guard let android = session.devices.first(
@@ -169,6 +173,8 @@ struct RemoteView: View {
             }
         }
         PendingRemoteNotification.nid = nil
+        PendingRemoteNotification.autoConnect = false
+        guard let nid else { return }
         let pkg = PendingRemoteNotification.pkg ?? ""
         PendingRemoteNotification.pkg = nil
         Task {

@@ -165,6 +165,9 @@ struct ContentView: View {
                 route = .home
                 NotificationCenter.default.post(
                     name: .yangHomeCard, object: url.host)
+            case "android-control":
+                PendingRemoteNotification.autoConnect = true
+                route = .remote
             case "remote":
                 let query = URLComponents(url: url,
                     resolvingAgainstBaseURL: false)?

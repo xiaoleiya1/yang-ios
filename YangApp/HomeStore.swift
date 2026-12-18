@@ -63,9 +63,39 @@ final class HomeStore: ObservableObject {
         var id: String { (kind ?? "") + text }
     }
 
+    struct AndroidState: Decodable {
+        var online: Bool?
+        var model: String?
+        var battery: Int?
+        var charging: Bool?
+        var screenOn: Bool?
+        var locked: Bool?
+        var network: String?
+        var rxBps: Double?
+        var txBps: Double?
+        var ageSeconds: Int?
+        enum CodingKeys: String, CodingKey {
+            case online, model, battery, charging, locked, network
+            case screenOn = "screen_on"
+            case rxBps = "rx_bps"
+            case txBps = "tx_bps"
+            case ageSeconds = "age_seconds"
+        }
+        var networkText: String {
+            switch network {
+            case "wifi": return "WiFi"
+            case "cellular": return "流量"
+            case "ethernet": return "有线"
+            case "none": return "无网络"
+            default: return "网络未知"
+            }
+        }
+    }
+
     private struct CapsulePayload: Decodable {
         var server: ServerState?
         var network: NetworkState?
+        var android: AndroidState?
         var reminders: [Reminder]?
     }
 
@@ -175,6 +205,7 @@ final class HomeStore: ObservableObject {
     }
 
     @Published var server: ServerState?
+    @Published var android: AndroidState?
     @Published var network: NetworkState?
     @Published var reminders: [Reminder] = []
     /// nil until the first capsule fetch lands, so launch
@@ -225,7 +256,7 @@ final class HomeStore: ObservableObject {
     /// and nav tiles per row (2–4). Server settings are
     /// the truth; defaults match the old fixed layout.
     static let homeCardKeys = ["greeting", "notifications",
-                               "server"]
+                               "android", "server"]
     @Published var cardsOrder: [String] = HomeStore.homeCardKeys
     @Published var navColumns: Int = 2
     private var lastHomeLayoutChangeAt = Date.distantPast
@@ -354,6 +385,7 @@ final class HomeStore: ObservableObject {
             guard let payload else { return }
             server = payload.server
             network = payload.network
+            android = payload.android
             reminders = payload.reminders ?? []
         }
     }

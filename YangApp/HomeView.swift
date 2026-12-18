@@ -55,11 +55,12 @@ struct HomeView: View {
 
     private enum Card: String, CaseIterable, Identifiable {
         var id: String { rawValue }
-        case greeting, notifications, server
+        case greeting, notifications, android, server
         var label: String {
             switch self {
             case .greeting: return "时间天气"
             case .notifications: return "通知"
+            case .android: return "安卓备用机"
             case .server: return "服务器"
             }
         }
@@ -77,6 +78,8 @@ struct HomeView: View {
                 return store.cardEnabled("greeting")
             case .notifications:
                 return store.cardEnabled("notifications")
+            case .android:
+                return store.cardEnabled("android")
             case .server:
                 return store.cardEnabled("server")
             }
@@ -238,6 +241,11 @@ struct HomeView: View {
             return parts.joined(separator: " · ")
         case .notifications:
             return "通知记录"
+        case .android:
+            guard let a = store.android, a.online == true else {
+                return "安卓离线"
+            }
+            return "安卓在线 · 电量 \(a.battery.map(String.init) ?? "--")% · \(a.networkText)"
         case .server:
             return store.reminders.first { $0.scene == "server" }?.text
                 ?? (store.serverOnline == nil ? "服务器"
@@ -424,6 +432,7 @@ struct HomeView: View {
         switch card {
         case .greeting: greetingCard
         case .notifications: notificationsCard
+        case .android: androidCard
         case .server: serverCard
         }
         }
@@ -538,6 +547,67 @@ struct HomeView: View {
                     }
                     Spacer(minLength: 0)
                 }
+            }
+        }
+    }
+
+    /// 备用机卡: 屏幕 / 电池 / 网络 at a glance, tap for
+    /// detail + remote control entry (2026-12-18).
+    private var androidCard: some View {
+        cardShell(interactive: true) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(store.android?.online == true
+                              ? YangTheme.accent : Color.red)
+                        .frame(width: 9, height: 9)
+                    Text(store.android?.online == true
+                         ? "安卓在线" : "安卓离线")
+                        .font(.headline)
+                        .foregroundStyle(YangTheme.text)
+                    Spacer()
+                    Text(store.android?.model ?? "备用机")
+                        .font(.caption)
+                        .foregroundStyle(YangTheme.secondary)
+                        .lineLimit(1)
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: store.android?.charging == true
+                          ? "battery.100.bolt" : "battery.75")
+                        .foregroundStyle(YangTheme.accent)
+                    Text(store.android?.battery.map { "\($0)%" }
+                         ?? "--%")
+                        .font(.system(size: 40, weight: .semibold,
+                                      design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(YangTheme.text)
+                    Text(store.android?.charging == true
+                         ? "充电中" : "电池")
+                        .font(.footnote)
+                        .foregroundStyle(YangTheme.secondary)
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Label(store.android?.screenOn == true
+                              ? (store.android?.locked == true
+                                 ? "亮屏锁定" : "亮屏使用中")
+                              : "息屏",
+                              systemImage: "iphone")
+                        Label(store.android?.networkText ?? "网络未知",
+                              systemImage: store.android?.network
+                                  == "wifi" ? "wifi"
+                                  : "antenna.radiowaves.left.and.right")
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(YangTheme.text)
+                }
+                metric("电量", store.android?.battery.map(Double.init))
+                Spacer(minLength: 0)
+                Text(store.android?.online == true
+                     ? "↓ \(Self.rateText(store.android?.rxBps)) · ↑ \(Self.rateText(store.android?.txBps)) · 点开控制安卓"
+                     : "超过 3 分钟未上报，点开查看")
+                    .font(.caption)
+                    .foregroundStyle(YangTheme.secondary)
+                    .lineLimit(1)
             }
         }
     }
@@ -720,6 +790,41 @@ struct HomeView: View {
                         powerButton("重启", "arrow.clockwise", "restart")
                         powerButton("关机", "power", "shutdown")
                     }
+                case .android:
+                    detailRow("smartphone",
+                              store.android?.online == true
+                                  ? "安卓在线" : "安卓离线",
+                              store.android?.model ?? "备用机")
+                    detailRow("battery.75", "电池",
+                              (store.android?.battery.map {
+                                  "\($0)%" } ?? "--")
+                              + (store.android?.charging == true
+                                 ? " · 充电中" : ""))
+                    detailRow("iphone", "屏幕",
+                              store.android?.screenOn == true
+                                  ? (store.android?.locked == true
+                                     ? "亮屏锁定" : "亮屏使用中")
+                                  : "息屏")
+                    detailRow("wifi", "网络",
+                              store.android?.networkText ?? "未知")
+                    detailRow("arrow.down.circle.fill", "下载速率",
+                              Self.rateText(store.android?.rxBps))
+                    detailRow("arrow.up.circle.fill", "上传速率",
+                              Self.rateText(store.android?.txBps))
+                    Button {
+                        expandedCard = nil
+                        onOpenRemote()
+                    } label: {
+                        Label("控制安卓", systemImage: "display")
+                            .font(.headline)
+                            .foregroundStyle(YangTheme.accent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .glassCard(
+                                radius: YangLayout.radiusCard,
+                                interactive: true)
+                    }
+                    .buttonStyle(.plain)
                 case .notifications:
                     EmptyView()
                 }

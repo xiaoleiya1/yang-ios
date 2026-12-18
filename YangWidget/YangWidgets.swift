@@ -936,3 +936,124 @@ struct GreetingWidgetView: View {
             : parts.joined(separator: " · ")
     }
 }
+
+// MARK: - 安卓备用机 (status + tap to control)
+
+struct AndroidEntry: TimelineEntry {
+    let date: Date
+    var online: Bool?
+    var battery: Int?
+    var charging = false
+    var screenOn = false
+    var locked = false
+    var network = ""
+}
+
+struct AndroidProvider: TimelineProvider {
+    func placeholder(in context: Context) -> AndroidEntry {
+        AndroidEntry(date: Date(), online: true, battery: 86,
+                     network: "wifi")
+    }
+    func getSnapshot(in context: Context,
+                     completion: @escaping (AndroidEntry) -> Void) {
+        if context.isPreview {
+            completion(placeholder(in: context)); return
+        }
+        Task { completion(await fetch()) }
+    }
+    func getTimeline(in context: Context,
+                     completion: @escaping (Timeline<AndroidEntry>) -> Void) {
+        Task {
+            let entry = await fetch()
+            completion(Timeline(
+                entries: [entry],
+                policy: .after(Date().addingTimeInterval(15 * 60))))
+        }
+    }
+    private func fetch() async -> AndroidEntry {
+        var entry = AndroidEntry(date: Date())
+        var request = URLRequest(
+            url: URL(string: "https://113.44.75.227/api/capsule")!)
+        request.timeoutInterval = 10
+        if let (data, response) = try? await URLSession.shared.data(
+                for: request),
+           (response as? HTTPURLResponse)?.statusCode == 200,
+           let object = try? JSONSerialization.jsonObject(with: data)
+               as? [String: Any],
+           let android = object["android"] as? [String: Any] {
+            entry.online = android["online"] as? Bool ?? false
+            entry.battery = android["battery"] as? Int
+            entry.charging = android["charging"] as? Bool ?? false
+            entry.screenOn = android["screen_on"] as? Bool ?? false
+            entry.locked = android["locked"] as? Bool ?? false
+            entry.network = android["network"] as? String ?? ""
+        }
+        return entry
+    }
+}
+
+struct YangAndroidWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "YangAndroidWidget",
+                            provider: AndroidProvider()) { entry in
+            AndroidWidgetView(entry: entry)
+        }
+        .configurationDisplayName("YANG 安卓备用机")
+        .description("备用机电量、屏幕与网络，点按控制安卓")
+        .supportedFamilies([.systemSmall, .systemMedium,
+                            .accessoryRectangular])
+    }
+}
+
+struct AndroidWidgetView: View {
+    var entry: AndroidEntry
+    @Environment(\.widgetFamily) private var family
+    private var networkText: String {
+        switch entry.network {
+        case "wifi": return "WiFi"
+        case "cellular": return "流量"
+        case "none": return "无网络"
+        default: return "网络未知"
+        }
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            WidgetHeader(title: "安卓备用机", symbol: "smartphone")
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(entry.online == true
+                          ? YangTheme.accent : Color.red)
+                    .frame(width: 9, height: 9)
+                Text(entry.online == true ? "在线"
+                     : entry.online == false ? "离线" : "读取失败")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(YangTheme.text)
+                Spacer(minLength: 0)
+                Text(entry.battery.map { "\($0)%" } ?? "--%")
+                    .font(.system(size: 20, weight: .semibold,
+                                  design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(YangTheme.text)
+            }
+            Text((entry.charging ? "充电中 · " : "电池 · ")
+                 + (entry.screenOn
+                    ? (entry.locked ? "亮屏锁定" : "亮屏使用中")
+                    : "息屏")
+                 + " · " + networkText)
+                .font(.system(size: 12))
+                .foregroundStyle(YangTheme.secondary)
+                .lineLimit(2)
+            if family != .accessoryRectangular {
+                Spacer(minLength: 0)
+                Text("点按控制安卓")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(YangTheme.accent)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity,
+               alignment: .topLeading)
+        .widgetURL(URL(string: "yang://android-control")!)
+        .widgetBackground()
+    }
+}
