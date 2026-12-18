@@ -497,12 +497,22 @@ struct NativePageHeader<Trailing: View>: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Button(action: onBack) {
+            Button {
+                YangAPI.haptic()
+                onBack()
+            } label: {
+                // 48pt hit area around the 38pt glass circle:
+                // a light tap anywhere on/near the button must
+                // go back, not only a precise hit on the
+                // chevron glyph (glass material alone does not
+                // reliably take the touch).
                 Image(systemName: "chevron.left")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(YangTheme.text)
                     .frame(width: 38, height: 38)
                     .glassCapsule()
+                    .frame(width: 48, height: 48)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("返回")

@@ -20,6 +20,22 @@ jobs:
             base64 -D -i /tmp/icon.b64 -o "$out"
           done
           find . -name '*.png' | sort
+      - name: Inject widget read-only token
+        env:
+          WIDGET_TOKEN: ${{ secrets.WIDGET_TOKEN }}
+        run: |
+          if [ -n "$WIDGET_TOKEN" ]; then
+            python3 - <<'PYEOF'
+          import os, pathlib
+          p = pathlib.Path("YangWidget/YangWidgets.swift")
+          t = p.read_text()
+          assert "__WIDGET_TOKEN__" in t
+          p.write_text(t.replace("__WIDGET_TOKEN__", os.environ["WIDGET_TOKEN"]))
+          print("widget token injected")
+          PYEOF
+          else
+            echo "WIDGET_TOKEN secret missing; widget stays placeholder"
+          fi
       - name: Install XcodeGen
         run: |
           curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip

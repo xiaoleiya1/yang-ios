@@ -1007,24 +1007,38 @@ struct NotifyRow: View {
     }
 }
 
-/// Full notification history with source filter capsules;
-/// tapping a row follows its yang:// deep link.
+/// Full notification history. Simple grouped categories,
+/// swipe left/right anywhere on the list to switch category,
+/// Bark/YANG choice + Android pairing status at the top so
+/// notification setup lives where notifications are read.
 struct NotificationsView: View {
     @ObservedObject var store: HomeStore
     var onBack: () -> Void
+    var onOpenRemote: () -> Void = {}
     @State private var confirmClear = false
     @State private var filter = "all"
 
-    private static let filters: [(String, String)] = [
-        ("all", "全部"), ("gmail", "邮箱"), ("android", "安卓"),
-        ("drive", "网盘"), ("album", "相册"), ("honor", "荣耀"),
-        ("accounting", "记账"), ("system", "系统"),
-        ("server", "服务器"), ("first", "First"), ("pair", "配对"),
+    /// Few, grouped options instead of one capsule per source:
+    /// 云空间 = 网盘+相册, 系统 = 系统/服务器/First/配对.
+    private static let filters: [(String, String, [String])] = [
+        ("all", "全部", []),
+        ("gmail", "邮箱", ["gmail"]),
+        ("android", "安卓", ["android"]),
+        ("cloud", "云空间", ["drive", "album"]),
+        ("honor", "荣耀", ["honor"]),
+        ("accounting", "记账", ["accounting"]),
+        ("system", "系统", ["system", "server", "first", "pair"]),
     ]
 
+    private var filterIndex: Int {
+        Self.filters.firstIndex { $0.0 == filter } ?? 0
+    }
+
     private var shown: [HomeStore.NotifyItem] {
-        filter == "all" ? store.history
-            : store.history.filter { ($0.source ?? "system") == filter }
+        let sources = Self.filters[filterIndex].2
+        if sources.isEmpty { return store.history }
+        return store.history.filter {
+            sources.contains($0.source ?? "system") }
     }
 
     var body: some View {
@@ -1037,53 +1051,82 @@ struct NotificationsView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .glassCapsule()
+                        .contentShape(Capsule())
                         .buttonStyle(.plain)
                 }
             }
+            setupCard
             filterCapsules
-            if shown.isEmpty {
-                ScrollView {
-                    VStack {
-                        Spacer(minLength: 160)
-                        Text(store.historyFailed
-                             ? "读取失败，下拉重试" : "暂无通知")
-                            .font(.subheadline)
-                            .foregroundStyle(YangTheme.secondary)
-                        Spacer(minLength: 160)
+            Group {
+                if shown.isEmpty {
+                    ScrollView {
+                        VStack(spacing: 8) {
+                            Spacer(minLength: 120)
+                            Image(systemName: "bell.slash")
+                                .font(.system(size: 26, weight: .light))
+                                .foregroundStyle(YangTheme.accent)
+                            Text(store.historyFailed
+                                 ? "读取失败，下拉重试"
+                                 : "暂无通知")
+                                .font(.subheadline)
+                                .foregroundStyle(YangTheme.secondary)
+                            Text("左右滑动切换分类")
+                                .font(.caption)
+                                .foregroundStyle(YangTheme.secondary)
+                            Spacer(minLength: 120)
+                        }
+                        .frame(maxWidth: .infinity)
                     }
-                    .frame(maxWidth: .infinity)
-                }
-                .scrollIndicators(.hidden)
-                .refreshable { store.fetchHistory() }
-            } else {
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(Array(shown.enumerated()),
-                                id: \.element.id) { index, item in
-                            Button {
-                                if let raw = item.url,
-                                   let url = URL(string: raw) {
-                                    PendingDeepLink.open(url)
+                    .scrollIndicators(.hidden)
+                    .refreshable { store.fetchHistory() }
+                } else {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(Array(shown.enumerated()),
+                                    id: \.element.id) { index, item in
+                                Button {
+                                    if let raw = item.url,
+                                       let url = URL(string: raw) {
+                                        PendingDeepLink.open(url)
+                                    }
+                                } label: {
+                                    NotifyRow(item: item, showDate: true)
+                                        .padding(.vertical, 6)
+                                        .contentShape(Rectangle())
                                 }
-                            } label: {
-                                NotifyRow(item: item, showDate: true)
-                                    .padding(.vertical, 6)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            if index < shown.count - 1 {
-                                YangRowDivider(inset: 54)
+                                .buttonStyle(.plain)
+                                if index < shown.count - 1 {
+                                    YangRowDivider(inset: 54)
+                                }
                             }
                         }
+                        .yangGroupedCard()
+                        .yangPageColumn()
                     }
-                    .yangGroupedCard()
-                    .yangPageColumn()
+                    .scrollIndicators(.hidden)
+                    .refreshable { store.fetchHistory() }
                 }
-                .scrollIndicators(.hidden)
-                .refreshable { store.fetchHistory() }
             }
+            // Swipe left/right switches category; vertical
+            // scrolling and row taps keep working because the
+            // gesture only fires on a clear horizontal drag.
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 48)
+                    .onEnded { value in
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        guard abs(dx) > 64,
+                              abs(dx) > abs(dy) * 1.6 else {
+                            return
+                        }
+                        stepFilter(dx < 0 ? 1 : -1)
+                    })
+            .animation(YangMotion.page, value: filter)
         }
-        .onAppear { store.fetchHistory() }
+        .onAppear {
+            store.fetchHistory()
+            store.fetchSettings()
+        }
         .alert("清空通知记录？",
                             isPresented: $confirmClear) {
             Button("清空", role: .destructive) {
@@ -1093,30 +1136,132 @@ struct NotificationsView: View {
         }
     }
 
-    /// Horizontally scrolling glass capsules; selected is the
-    /// pale accent fill with dark text, never a dark capsule.
-    private var filterCapsules: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(Self.filters, id: \.0) { key, label in
-                    Button {
-                        filter = key
-                    } label: {
-                        Text(label)
-                            .font(.footnote.weight(
-                                filter == key ? .semibold : .regular))
+    private func stepFilter(_ delta: Int) {
+        let next = min(max(filterIndex + delta, 0),
+                       Self.filters.count - 1)
+        guard next != filterIndex else { return }
+        YangAPI.haptic()
+        withAnimation(YangMotion.spring) {
+            filter = Self.filters[next].0
+        }
+    }
+
+    /// Bark 设置 + 配对区: channel choice and Android pairing
+    /// status in one compact glass card.
+    private var setupCard: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: "bell.badge.fill")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(YangTheme.accent)
+                    .frame(width: 30, height: 30)
+                    .glassCapsule(interactive: false)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("通知方式")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(YangTheme.text)
+                    Text(store.notificationsMode == "yang"
+                         ? "软件内接收 · 不保活"
+                         : "Bark 锁屏推送 · 不耗电")
+                        .font(.caption)
+                        .foregroundStyle(YangTheme.secondary)
+                }
+                Spacer(minLength: 8)
+                Picker("通知方式", selection: Binding(
+                    get: { store.notificationsMode },
+                    set: { store.setNotificationsMode($0) })) {
+                    Text("Bark").tag("bark")
+                    Text("YANG").tag("yang")
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 140)
+                .accessibilityLabel("通知方式")
+            }
+            .padding(.vertical, 10)
+            YangRowDivider(inset: 42)
+            Button(action: onOpenRemote) {
+                HStack(spacing: 12) {
+                    Image(systemName:
+                        "iphone.gen3.radiowaves.left.and.right")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(YangTheme.accent)
+                        .frame(width: 30, height: 30)
+                        .glassCapsule(interactive: false)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("安卓配对")
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(YangTheme.text)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .glassCapsule(tint: filter == key
-                                ? YangTheme.accent.opacity(0.22)
-                                : nil)
+                        Text(pairingText)
+                            .font(.caption)
+                            .foregroundStyle(YangTheme.secondary)
                     }
-                    .buttonStyle(.plain)
+                    Spacer(minLength: 8)
+                    Circle()
+                        .fill(store.androidPaired == true
+                              ? YangTheme.accent
+                              : YangTheme.secondary.opacity(0.45))
+                        .frame(width: 8, height: 8)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(YangTheme.secondary)
+                }
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .yangGroupedCard()
+        .padding(.horizontal, YangLayout.margin)
+        .padding(.bottom, 4)
+        .frame(maxWidth: 900)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var pairingText: String {
+        switch store.androidPaired {
+        case .some(true): return "已配对 · 安卓通知转发中"
+        case .some(false): return "未配对 · 点按去配对"
+        case .none: return "配对状态读取中"
+        }
+    }
+
+    /// Glass capsules; the selected one scrolls into view
+    /// when a swipe changes the category.
+    private var filterCapsules: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Self.filters, id: \.0) { key, label, _ in
+                        Button {
+                            YangAPI.haptic()
+                            withAnimation(YangMotion.spring) {
+                                filter = key
+                            }
+                        } label: {
+                            Text(label)
+                                .font(.footnote.weight(
+                                    filter == key
+                                        ? .semibold : .regular))
+                                .foregroundStyle(YangTheme.text)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .glassCapsule(tint: filter == key
+                                    ? YangTheme.accent.opacity(0.22)
+                                    : nil)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .id(key)
+                    }
+                }
+                .padding(.horizontal, YangLayout.margin)
+                .padding(.vertical, 8)
+            }
+            .onChange(of: filter) { value in
+                withAnimation(YangMotion.spring) {
+                    proxy.scrollTo(value, anchor: .center)
                 }
             }
-            .padding(.horizontal, YangLayout.margin)
-            .padding(.vertical, 8)
         }
     }
 }

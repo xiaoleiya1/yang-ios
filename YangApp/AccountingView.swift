@@ -277,7 +277,11 @@ struct AccountingView: View {
                     .font(.system(size: 16, weight: .semibold))
                     .frame(width: 40, height: 40)
                     .background(YangTheme.cardFill, in: Circle())
+                    .frame(width: 48, height: 48)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("返回")
             Text("记账").font(.title2.weight(.bold))
             if store.syncing {
                 ProgressView().controlSize(.small)

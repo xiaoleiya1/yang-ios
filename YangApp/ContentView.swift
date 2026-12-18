@@ -51,7 +51,8 @@ struct ContentView: View {
                         onOpenNotifications: { route = .notifications },
                         onOpenSettings: { activeSheet = .settings })
                 case .notifications:
-                    NotificationsView(store: store) { route = .home }
+                    NotificationsView(store: store, onBack: { route = .home },
+                                      onOpenRemote: { route = .remote })
                 case .remote:
                     RemoteView { route = .home }
                 case .cloud(let tab):

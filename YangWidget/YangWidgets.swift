@@ -238,7 +238,6 @@ struct ClockView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             WidgetHeader(title: "时间", symbol: "clock.fill")
-            Spacer(minLength: 0)
             switch entry.style {
             case .greeting:
                 Text(greetingText(entry.date))
@@ -393,7 +392,6 @@ struct WeatherView: View {
         VStack(alignment: .leading, spacing: 4) {
             WidgetHeader(title: entry.place.isEmpty ? "天气" : entry.place,
                          symbol: "cloud.sun.fill")
-            Spacer(minLength: 0)
             if let temp = entry.temp {
                 if entry.style == .minimal {
                     HStack(spacing: 8) {
@@ -592,7 +590,6 @@ struct SunsetView: View {
         VStack(alignment: .leading, spacing: 4) {
             WidgetHeader(title: entry.place.isEmpty ? "日落" : entry.place,
                          symbol: "sunset.fill")
-            Spacer(minLength: 0)
             if let sunset = entry.sunset {
                 if entry.style == .countdown {
                     // Relative style localizes ("2小时后") and ticks
@@ -744,9 +741,8 @@ struct ServerView: View {
     @Environment(\.widgetFamily) private var family
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             WidgetHeader(title: "服务器", symbol: "server.rack")
-            Spacer(minLength: 0)
             HStack(spacing: 8) {
                 Circle()
                     .fill(entry.online == true
@@ -755,29 +751,36 @@ struct ServerView: View {
                     .frame(width: 9, height: 9)
                 Text(entry.online == true ? "在线"
                      : entry.online == false ? "离线" : "读取失败")
-                    .font(.system(size: family == .systemMedium ? 26 : 21,
+                    .font(.system(size: family == .systemMedium ? 26 : 22,
                                   weight: .semibold))
                     .foregroundStyle(YangTheme.text)
-            }
-            if entry.online == true {
-                if entry.style == .metrics
-                    || (entry.style == .standard
-                        && family == .systemMedium) {
-                    HStack(spacing: family == .systemMedium ? 16 : 12) {
-                        metric("CPU", entry.cpu)
-                        metric("内存", entry.memory)
-                        metric("磁盘", entry.disk)
-                    }
-                } else if let uptime = entry.uptime {
+                if let uptime = entry.uptime, entry.online == true {
                     Text("运行 \(uptime / 86400) 天")
-                        .font(.system(size: 13))
+                        .font(.system(size: 12))
                         .foregroundStyle(YangTheme.secondary)
                 }
             }
+            if entry.online == true {
+                // Metrics in every size: the small widget used
+                // to show only 在线 over a large blank area.
+                HStack(spacing: family == .systemMedium ? 18 : 12) {
+                    metric("CPU", entry.cpu)
+                    metric("内存", entry.memory)
+                    metric("磁盘", entry.disk)
+                }
+            } else {
+                Text(entry.online == false
+                     ? "服务器离线，点按打开 YANG"
+                     : "暂时读不到状态，点按重试")
+                    .font(.system(size: 13))
+                    .foregroundStyle(YangTheme.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 0)
         }
-        .padding(16)
+        .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity,
-               alignment: .leading)
+               alignment: .topLeading)
         .widgetURL(YangLink.server)
         .widgetBackground()
     }
@@ -856,34 +859,80 @@ struct YangGreetingWidget: Widget {
 struct GreetingWidgetView: View {
     var entry: GreetingEntry
     @Environment(\.widgetFamily) private var family
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            WidgetHeader(title: greetingText(entry.date),
-                         symbol: "clock.fill")
-            Spacer(minLength: 0)
-            Text(entry.date, style: .time)
-                .font(.system(size: family == .systemMedium ? 44 : 34,
-                              weight: .semibold, design: .rounded))
-                .foregroundStyle(YangTheme.text)
-                .minimumScaleFactor(0.6).lineLimit(1)
-            HStack(spacing: 6) {
-                Text(entry.date.formatted(.dateTime.month().day().weekday(.wide)))
-                if let temp = entry.temp {
-                    if let code = entry.code {
-                        Image(systemName: weatherSymbol(code))
-                        Text("\(Int(temp.rounded()))° \(weatherWord(code))")
+        if family == .accessoryRectangular {
+            // Lock-screen rectangle is ~160x76: the home-screen
+            // layout (34pt time + padding) was occluded there.
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(greetingText(entry.date))
+                        .font(.system(size: 13, weight: .semibold))
+                        .widgetAccentable()
+                    Text(entry.date, style: .time)
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                Text(statusText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .widgetURL(URL(string: "yang://greeting")!)
+            .widgetBackground(accessory: true)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                WidgetHeader(title: greetingText(entry.date),
+                             symbol: "clock.fill")
+                Text(entry.date, style: .time)
+                    .font(.system(
+                        size: family == .systemMedium ? 42 : 34,
+                        weight: .semibold, design: .rounded))
+                    .foregroundStyle(YangTheme.text)
+                    .minimumScaleFactor(0.6).lineLimit(1)
+                Text(entry.date.formatted(
+                        .dateTime.month().day().weekday(.wide)))
+                    .font(.system(size: 13))
+                    .foregroundStyle(YangTheme.secondary)
+                HStack(spacing: 6) {
+                    if let temp = entry.temp {
+                        if let code = entry.code {
+                            Image(systemName: weatherSymbol(code))
+                                .foregroundStyle(YangTheme.accent)
+                            Text("\(Int(temp.rounded()))° \(weatherWord(code))")
+                        } else {
+                            Text("\(Int(temp.rounded()))°")
+                        }
+                        if !entry.place.isEmpty {
+                            Text(entry.place).lineLimit(1)
+                        }
                     } else {
-                        Text("\(Int(temp.rounded()))°")
+                        Image(systemName: "location.slash")
+                            .foregroundStyle(YangTheme.secondary)
+                        Text("打开 YANG 同步位置")
                     }
                 }
-                if !entry.place.isEmpty { Text(entry.place).lineLimit(1) }
+                .font(.system(size: 13))
+                .foregroundStyle(YangTheme.secondary)
+                Spacer(minLength: 0)
             }
-            .font(.system(size: 13))
-            .foregroundStyle(YangTheme.secondary)
+            .padding(14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                   alignment: .topLeading)
+            .widgetURL(URL(string: "yang://greeting")!)
+            .widgetBackground()
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .widgetURL(URL(string: "yang://greeting")!)
-        .widgetBackground()
+    }
+
+    private var statusText: String {
+        var parts: [String] = []
+        if let temp = entry.temp {
+            parts.append(entry.code.map {
+                "\(Int(temp.rounded()))° \(weatherWord($0))"
+            } ?? "\(Int(temp.rounded()))°")
+        }
+        if !entry.place.isEmpty { parts.append(entry.place) }
+        return parts.isEmpty ? "打开 YANG 同步位置"
+            : parts.joined(separator: " · ")
     }
 }

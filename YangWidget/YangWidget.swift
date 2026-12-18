@@ -282,9 +282,16 @@ struct YangWidgetView: View {
                 ForEach(entry.items.prefix(limit)) { item in
                     row(item)
                 }
-                Spacer(minLength: 0)
+                if family != .systemSmall {
+                    Spacer(minLength: 0)
+                    Text(entry.failed
+                         ? "读取失败 · 点按打开 YANG"
+                         : "共 \(entry.total) 条 · 点按查看全部")
+                        .font(.system(size: 11))
+                        .foregroundStyle(YangTheme.secondary)
+                }
             }
-            .padding(16)
+            .padding(14)
         }
     }
 
@@ -445,6 +452,11 @@ struct YangWidgetBundle: WidgetBundle {
         YangGreetingWidget() // 时间天气卡
         YangWidget()         // 通知卡
         YangServerWidget()   // 服务器卡
+        // Re-registered: removing these kinds in 2.6 left
+        // already-placed desktop widgets blank/occluded.
+        YangClockWidget()
+        YangWeatherWidget()
+        YangSunsetWidget()
         YangLiveActivity()
     }
 }
