@@ -12,7 +12,6 @@ struct HomeView: View {
     var onOpenCloud: (CloudTab) -> Void
     var onOpenHonor: () -> Void
     var onOpenAccounting: () -> Void
-    var onOpenNotifications: () -> Void
     var onOpenSettings: () -> Void
 
     @State private var currentCard = 0
@@ -171,8 +170,13 @@ struct HomeView: View {
             pendingCard = nil
             return
         }
-        guard let pendingCard,
-              let index = cards.firstIndex(where: {
+        guard let pendingCard else { return }
+        if pendingCard == "notifications" {
+            self.pendingCard = nil
+            expandedCard = .notifications
+            return
+        }
+        guard let index = cards.firstIndex(where: {
                   $0.rawValue == (pendingCard == "weather" || pendingCard == "sunset"
                       ? "greeting" : pendingCard)
               }) else { return }
@@ -284,7 +288,7 @@ struct HomeView: View {
                         }
                         else { onOpenRemote() }
                     } else if nearestCard == .notifications {
-                        onOpenNotifications()
+                        expandedCard = .notifications
                     }
                 }
                 .yangGlassID("headerCapsule", in: headerGlass)
@@ -425,10 +429,11 @@ struct HomeView: View {
         }
         .contentShape(RoundedRectangle(cornerRadius: YangLayout.radiusHero))
         .onTapGesture {
-            if card != .notifications {
-                haptic(); expandedCard = card
-                if card != .server { loadDistrict() }
-            }
+            // Every card opens as a bottom sheet (half, then
+            // swipe up for full) — notifications included,
+            // no separate page jump.
+            haptic(); expandedCard = card
+            if card == .greeting { loadDistrict() }
         }
     }
 
@@ -517,7 +522,7 @@ struct HomeView: View {
                     Text("通知")
                         .font(.system(size: 16, weight: .semibold))
                     Spacer()
-                    Image(systemName: "chevron.right")
+                    Image(systemName: "chevron.up")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(YangTheme.secondary)
                 }
@@ -535,8 +540,6 @@ struct HomeView: View {
                 }
             }
         }
-        .contentShape(RoundedRectangle(cornerRadius: YangLayout.radiusHero))
-        .onTapGesture { onOpenNotifications() }
     }
 
     private var serverCard: some View {
@@ -643,6 +646,20 @@ struct HomeView: View {
 
     @ViewBuilder
     private func expandedSheet(_ card: Card) -> some View {
+        if card == .notifications {
+            // Bottom half-sheet first; swipe up expands to
+            // full screen (large detent), swipe down closes.
+            NotificationsView(
+                store: store, embedded: true,
+                onBack: { expandedCard = nil },
+                onOpenRemote: {
+                    expandedCard = nil
+                    onOpenRemote()
+                })
+            .background(YangBackground())
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        } else {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
@@ -712,6 +729,7 @@ struct HomeView: View {
         .background(YangBackground())
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        }
     }
 
     private func detailRow(_ symbol: String, _ title: String,
@@ -1013,6 +1031,9 @@ struct NotifyRow: View {
 /// notification setup lives where notifications are read.
 struct NotificationsView: View {
     @ObservedObject var store: HomeStore
+    /// In the home bottom sheet: title + close instead of
+    /// the page back header.
+    var embedded = false
     var onBack: () -> Void
     var onOpenRemote: () -> Void = {}
     @State private var confirmClear = false
@@ -1043,16 +1064,36 @@ struct NotificationsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            NativePageHeader(title: "通知", onBack: onBack) {
-                if !store.history.isEmpty {
-                    Button("清空") { confirmClear = true }
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(YangTheme.secondary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .glassCapsule()
-                        .contentShape(Capsule())
-                        .buttonStyle(.plain)
+            if embedded {
+                HStack(spacing: 10) {
+                    Text("通知")
+                        .font(.headline)
+                        .foregroundStyle(YangTheme.text)
+                    Spacer()
+                    clearButton
+                    Button {
+                        YangAPI.haptic()
+                        onBack()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(YangTheme.text)
+                            .frame(width: 36, height: 36)
+                            .glassCapsule()
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭")
+                }
+                .padding(.horizontal, YangLayout.margin)
+                .padding(.top, 14)
+                .padding(.bottom, 4)
+                .frame(maxWidth: 900)
+                .frame(maxWidth: .infinity)
+            } else {
+                NativePageHeader(title: "通知", onBack: onBack) {
+                    clearButton
                 }
             }
             setupCard
@@ -1143,6 +1184,20 @@ struct NotificationsView: View {
         YangAPI.haptic()
         withAnimation(YangMotion.spring) {
             filter = Self.filters[next].0
+        }
+    }
+
+    @ViewBuilder
+    private var clearButton: some View {
+        if !store.history.isEmpty {
+            Button("清空") { confirmClear = true }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(YangTheme.secondary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .glassCapsule()
+                .contentShape(Capsule())
+                .buttonStyle(.plain)
         }
     }
 

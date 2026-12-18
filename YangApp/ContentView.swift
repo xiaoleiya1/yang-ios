@@ -23,7 +23,6 @@ struct ContentView: View {
 
     enum Route: Equatable {
         case home
-        case notifications
         case remote
         case cloud(CloudTab)
         case honor
@@ -48,11 +47,7 @@ struct ContentView: View {
                         onOpenCloud: { route = .cloud($0) },
                         onOpenHonor: { route = .honor },
                         onOpenAccounting: { route = .accounting },
-                        onOpenNotifications: { route = .notifications },
                         onOpenSettings: { activeSheet = .settings })
-                case .notifications:
-                    NotificationsView(store: store, onBack: { route = .home },
-                                      onOpenRemote: { route = .remote })
                 case .remote:
                     RemoteView { route = .home }
                 case .cloud(let tab):
@@ -141,6 +136,18 @@ struct ContentView: View {
         }
     }
 
+    /// Notifications live in the home bottom sheet now;
+    /// deep links land on home and pop the sheet (posted
+    /// after home mounts so the receiver exists).
+    private func openNotificationsSheet() {
+        route = .home
+        store.fetchHistory()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            NotificationCenter.default.post(
+                name: .yangHomeCard, object: "notifications")
+        }
+    }
+
     /// Route an incoming URL (notification tap, widget) onto the
     /// native screens. The server still sends web-shaped URLs in
     /// push payloads; they are only ever interpreted, never loaded.
@@ -153,8 +160,7 @@ struct ContentView: View {
         if url.scheme == "yang" {
             switch url.host {
             case "notifications":
-                route = .notifications
-                store.fetchHistory()
+                openNotificationsSheet()
             case "weather", "sunset", "server", "greeting":
                 route = .home
                 NotificationCenter.default.post(
@@ -201,8 +207,7 @@ struct ContentView: View {
         }
         switch url.path {
         case "", "/":
-            route = .notifications
-            store.fetchHistory()
+            openNotificationsSheet()
         case "/tools/remote/", "/tools/remote":
             route = .remote
         case "/tools/drive/", "/tools/drive":
@@ -218,10 +223,9 @@ struct ContentView: View {
         case "/admin/", "/admin":
             route = .admin
         default:
-            // Unknown workbench path: notifications are the safest
-            // landing spot (push taps are about records).
-            route = .notifications
-            store.fetchHistory()
+            // Unknown workbench path: notification sheet is
+            // the safest landing spot (push taps are records).
+            openNotificationsSheet()
         }
     }
 }
