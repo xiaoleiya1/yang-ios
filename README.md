@@ -53,3 +53,6 @@ iOS 应用必须用 Apple 证书签名才能装到 iPhone，服务器是 Linux�
    （免费账号 7 天续签一次）。
 2. 有 Mac 时：`brew install xcodegen && cd ios && xcodegen generate
    && open YangApp.xcodeproj`，选自己的 Team 直接装到手机。
+
+## 发布版本规则
+每次发布必须递增 MARKETING_VERSION 和 CURRENT_PROJECT_VERSION（App 与 Widget 同步），并同步服务器 update_ios.json 版本号，否则软件内更新不提示。

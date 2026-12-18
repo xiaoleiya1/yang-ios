@@ -700,7 +700,7 @@ private struct RemoteViewer: View {
                     withAnimation(YangMotion.spring) {
                         showKeyboard.toggle()
                     }
-                    keyboardFocused = showKeyboard
+                    focusKeyboardSoon()
                 }
             }
         }
@@ -739,6 +739,15 @@ private struct RemoteViewer: View {
         .accessibilityLabel(label)
         .disabled(disabled)
         .opacity(disabled ? 0.4 : 1)
+    }
+
+    private func focusKeyboardSoon() {
+        keyboardFocused = false
+        guard showKeyboard else { return }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            if showKeyboard { keyboardFocused = true }
+        }
     }
 
     private func toggleZoom() {
@@ -848,6 +857,7 @@ private struct RemoteViewer: View {
                     modifierKey("del") { sendKey("Delete") }
                     modifierKey("tab") { sendKey("Tab") }
                     modifierKey("⌫") { sendKey("Backspace") }
+                    modifierKey("键盘") { focusKeyboardSoon() }
                 }
                 .padding(4)
                 .background(remoteGlass(
@@ -871,7 +881,7 @@ private struct RemoteViewer: View {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.bottom, 4)
+        .padding(.bottom, 8)
     }
 
     private func queueAndroidText(_ text: String) {
@@ -995,14 +1005,15 @@ private struct RemoteViewer: View {
                     // buttons, gathered in the upper-middle
                     // of the side -- never a full-height bar.
                     sidePanel
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                         .padding(.top, geo.size.height * 0.16)
                         .transition(.move(edge: .trailing)
                             .combined(with: .opacity))
                 } else {
                     sideHandle
+                        .frame(maxWidth: .infinity, maxHeight: .infinity,
+                               alignment: .topTrailing)
                         .padding(.top, geo.size.height * 0.18)
-                        .frame(maxHeight: .infinity,
-                               alignment: .top)
                         .transition(.opacity)
                 }
             }
@@ -1077,7 +1088,7 @@ private struct RemoteViewer: View {
                     chromeButton("lock.open", "解锁") { unlockAndroid(); scheduleSideChromeHide() }
                     chromeButton(showKeyboard ? "keyboard.chevron.compact.down" : "keyboard", showKeyboard ? "收起键盘" : "键盘直输") {
                         showKeyboard.toggle()
-                        keyboardFocused = showKeyboard
+                        focusKeyboardSoon()
                         hideSideChrome()
                     }
                 }
@@ -1725,9 +1736,9 @@ private struct RemoteKeyboardField: UIViewRepresentable {
 
     func updateUIView(_ field: UITextField, context: Context) {
         context.coordinator.parent = self
-        if isFocused, !context.coordinator.wasFocused {
-            field.becomeFirstResponder()
-        } else if !isFocused, context.coordinator.wasFocused {
+        if isFocused, !field.isFirstResponder {
+            DispatchQueue.main.async { field.becomeFirstResponder() }
+        } else if !isFocused, field.isFirstResponder {
             field.resignFirstResponder()
         }
         context.coordinator.wasFocused = isFocused
