@@ -81,7 +81,6 @@ final class HomeStore: ObservableObject {
         var notifications: Bool?
         var notificationsMode: String?
         var pushRules: [String: PushRule]?
-        var iosOnline: Bool?
         var hiddenTools: [String]?
         var toolsOrder: [String]?
         var customTools: [CustomTool]?
@@ -90,7 +89,6 @@ final class HomeStore: ObservableObject {
             case cards, notifications
             case notificationsMode = "notifications_mode"
             case pushRules = "push_rules"
-            case iosOnline = "ios_online"
             case hiddenTools = "hidden_tools"
             case toolsOrder = "tools_order"
             case customTools = "custom_tools"
@@ -197,31 +195,19 @@ final class HomeStore: ObservableObject {
             LiveActivityManager.shared.apply()
         }
     }
-    /// Notification delivery mode, server-stored: "auto" =
-    /// online queue / offline Bark, "yang" = in-app queue +
-    /// keep-alive polling, "bark" = Bark push (app keep-alive/
-    /// polling fully off). Mirrored to
-    /// UserDefaults so PushManager/KeepAlive/LiveActivity can
-    /// gate synchronously at launch.
-    @Published var notificationsMode: String = {
-        UserDefaults.standard.register(
-            defaults: ["yang-notify-mode": "auto"])
-        return UserDefaults.standard.string(
-            forKey: "yang-notify-mode") ?? "auto"
-    }() {
-        didSet {
-            guard notificationsMode != oldValue else { return }
-            UserDefaults.standard.set(notificationsMode,
-                                      forKey: "yang-notify-mode")
-            KeepAliveManager.shared.apply()
-            if notificationsMode != "bark" {
-                PushManager.shared.requestAuthorizationAndRegister()
-                PushManager.shared.fetchPending()
-            }
-        }
-    }
+    /// Notification delivery is Bark-only (2026-12-18): no
+    /// mode choice, no in-app queue polling, no keep-alive.
+    /// Fixed to "bark"; `fetchSettings` syncs the server
+    /// settings back to bark whenever it reports otherwise.
+    @Published private(set) var notificationsMode: String = {
+        UserDefaults.standard.set(PushManager.mode,
+                                  forKey: "yang-notify-mode")
+        return PushManager.mode
+    }()
+    /// One bark-sync POST in flight / already confirmed, so
+    /// the 60s settings fetch does not re-POST forever.
+    private var barkSyncDone = false
     @Published var pushRules: [String: PushRule] = [:]
-    @Published var iosOnline = false
     @Published var hiddenTools: [String] = []
     @Published var toolsOrder: [String] = []
     @Published var customTools: [CustomTool] = []
@@ -267,24 +253,8 @@ final class HomeStore: ObservableObject {
                 self?.fetchSettings()
             }
         })
-        NotificationCenter.default.addObserver(
-            forName: .yangNewPush, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.fetchHistory() }
-        }
-        timers.append(Timer.scheduledTimer(withTimeInterval: 15,
-                                           repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                if UIApplication.shared.applicationState == .active {
-                    self?.heartbeat()
-                }
-            }
-        })
-        heartbeat()
-        NotificationCenter.default.addObserver(
-            forName: UIApplication.willResignActiveNotification,
-            object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.heartbeat(background: true) }
-        }
+        // No presence heartbeat: it only fed auto-mode
+        // online/offline switching, which Bark-only removed.
         NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil, queue: .main) { [weak self] _ in
@@ -376,12 +346,12 @@ final class HomeStore: ObservableObject {
             if Date().timeIntervalSince(lastToggleAt) > 10 {
                 notificationsOn = payload.notifications != false
             }
-            if let mode = payload.notificationsMode,
-               ["auto", "yang", "bark"].contains(mode) {
-                notificationsMode = mode
+            if payload.notificationsMode != PushManager.mode {
+                syncBarkMode()
+            } else {
+                barkSyncDone = true
             }
             if let rules = payload.pushRules { pushRules = rules }
-            iosOnline = payload.iosOnline == true
             hiddenTools = payload.hiddenTools ?? []
             toolsOrder = payload.toolsOrder ?? []
             customTools = payload.customTools ?? []
@@ -423,38 +393,10 @@ final class HomeStore: ObservableObject {
     }
 
     func toggleNotifications() {
-        // Turning on while the system permission is denied
-        // used to flip the bell and then silently never
-        // banner. Check first; prompt if never asked.
-        guard !togglingNotifications else { return }
-        if notificationsOn {
-            performToggle()
-            return
-        }
-        UNUserNotificationCenter.current().getNotificationSettings {
-            [weak self] settings in
-            Task { @MainActor in
-                guard let self else { return }
-                switch settings.authorizationStatus {
-                case .denied:
-                    self.showTransient("系统通知已关闭，去设置开启")
-                case .notDetermined:
-                    let granted = (try? await UNUserNotificationCenter
-                        .current().requestAuthorization(
-                            options: [.alert, .sound, .badge,
-                                      .timeSensitive])) == true
-                    if granted {
-                        PushManager.shared
-                            .requestAuthorizationAndRegister()
-                        self.performToggle()
-                    } else {
-                        self.showTransient("系统通知未开启")
-                    }
-                default:
-                    self.performToggle()
-                }
-            }
-        }
+        // Bark delivers, so YANG needs no local notification
+        // permission of its own; the switch is purely the
+        // server-side on/off for Bark sending.
+        performToggle()
     }
 
     private func performToggle() {
@@ -483,11 +425,13 @@ final class HomeStore: ObservableObject {
         }
     }
 
-    func setNotificationsMode(_ mode: String) {
-        guard ["auto", "yang", "bark"].contains(mode),
-              mode != notificationsMode else { return }
-        let previous = notificationsMode
-        notificationsMode = mode
+    /// Force the server settings to Bark-only. Called from
+    /// `fetchSettings` whenever the server reports a mode
+    /// other than bark (old auto/yang value, or missing).
+    /// Retried on the next settings fetch until confirmed.
+    func syncBarkMode() {
+        guard !barkSyncDone else { return }
+        barkSyncDone = true
         Task {
             struct Payload: Decodable {
                 var ok: Bool?
@@ -502,36 +446,25 @@ final class HomeStore: ObservableObject {
             request.setValue("application/json",
                              forHTTPHeaderField: "Content-Type")
             request.httpBody = try? JSONSerialization.data(
-                withJSONObject: ["mode": mode])
+                withJSONObject: ["mode": PushManager.mode])
             guard let payload = await fetch(request, as: Payload.self),
-                  payload.ok == true else {
-                notificationsMode = previous
-                showTransient("通知方式切换失败，检查网络后重试")
-                YangAPI.diag("notify_mode_failed")
+                  payload.ok == true,
+                  payload.notificationsMode == PushManager.mode else {
+                barkSyncDone = false
+                YangAPI.diag("notify_bark_sync_failed")
                 return
             }
-            showTransient(mode == "bark" ? "通知走 Bark 接收"
-                          : mode == "yang" ? "通知走 YANG 软件接收"
-                          : "通知自动：在线软件，离线 Bark")
-            YangAPI.diag("notify_mode_" + mode)
-        }
-    }
-
-    /// Presence heartbeat for auto mode: foreground every 15s,
-    /// background reports offline at once so the server switches
-    /// to Bark without waiting for the 45s freshness window.
-    func heartbeat(background: Bool = false) {
-        Task {
-            _ = try? await YangAPI.json(
-                "/api/push/heartbeat", method: "POST",
-                body: ["state": background ? "background"
-                                           : "foreground"],
-                authorized: true)
+            UserDefaults.standard.set(PushManager.mode,
+                                      forKey: "yang-notify-mode")
+            YangAPI.diag("notify_bark_synced")
         }
     }
 
     func setPushRule(source: String, enabled: Bool,
-                     channel: String) {
+                     channel: String = PushManager.mode) {
+        // Bark-only: whatever a stale rule carried, saving a
+        // rule re-pins its channel to bark.
+        let channel = PushManager.mode
         pushRules[source] = PushRule(enabled: enabled,
                                      channel: channel)
         Task {
@@ -823,8 +756,3 @@ final class HomeStore: ObservableObject {
     }
 }
 
-extension Notification.Name {
-    /// Posted by PushManager when new queued notifications arrive,
-    /// so the native home can refresh its notification card at once.
-    static let yangNewPush = Notification.Name("yangNewPush")
-}

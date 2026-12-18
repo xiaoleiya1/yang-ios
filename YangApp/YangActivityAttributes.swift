@@ -5,10 +5,9 @@ import Foundation
 /// (starts/updates it) and the widget target (renders it) — see
 /// project.yml, same pattern as Theme.swift.
 ///
-/// Started locally by the app while keep-alive is on; no push
+/// Started locally by the app for agent / ongoing work; no push
 /// updates, so no paid developer account is needed. Note the
-/// activity only *shows* status — it does not keep the app alive
-/// by itself; the silent-audio / location keep-alive does that.
+/// activity only *shows* status — it does not keep the app alive.
 @available(iOS 16.1, *)
 struct YangActivityAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {

@@ -7,9 +7,9 @@ import UIKit
 /// groups append as one more header instead of a long vertical
 /// wall of expanded rows (2026-12-17 user direction).
 /// 安全 group holds exactly three things: 面容登录开关，
-/// 面容匹配状态，后台密码修改. 推送控制 group: mode
-/// （自动/仅YANG/仅Bark), iOS online state, per-source
-/// enable + channel. 锁屏密码 lives in 安卓远程控制
+/// 面容匹配状态，后台密码修改. 推送控制 group: Bark-only
+/// (no mode choice), per-source enable switches. 锁屏密码
+/// lives in 安卓远程控制
 /// (popup-guided when needed), server status on home.
 struct AdminView: View {
     @ObservedObject var store: HomeStore
@@ -196,43 +196,17 @@ struct AdminView: View {
         ("pair", "配对请求", "link"),
     ]
 
-    private var modeLabel: String {
-        switch store.notificationsMode {
-        case "yang": return "仅YANG"
-        case "bark": return "仅Bark"
-        default: return "自动"
-        }
-    }
-
     private var pushGroup: some View {
         group(
             id: "push", icon: "bell.badge", title: "推送控制",
-            summary: modeLabel + " · "
-                + (store.iosOnline ? "软件在线" : "软件离线")) {
+            summary: "Bark") {
             VStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Text("推送渠道")
-                            .foregroundStyle(YangTheme.text)
-                        Spacer()
-                        Circle()
-                            .fill(store.iosOnline
-                                  ? YangTheme.accent : YangTheme.secondary)
-                            .frame(width: 8, height: 8)
-                        Text(store.iosOnline ? "软件在线" : "软件离线")
-                            .font(.caption)
-                            .foregroundStyle(YangTheme.secondary)
-                    }
-                    Picker("推送渠道", selection: Binding(
-                        get: { store.notificationsMode },
-                        set: { store.setNotificationsMode($0) })) {
-                        Text("自动").tag("auto")
-                        Text("仅YANG").tag("yang")
-                        Text("仅Bark").tag("bark")
-                    }
-                    .pickerStyle(.segmented)
-                    Text("自动：软件在线走软件接收，离线走 Bark")
-                        .font(.caption)
+                HStack(spacing: 8) {
+                    Text("推送渠道")
+                        .foregroundStyle(YangTheme.text)
+                    Spacer()
+                    Text("Bark")
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(YangTheme.secondary)
                 }
                 .padding(.vertical, 11)
@@ -248,9 +222,7 @@ struct AdminView: View {
 
     private func pushSourceRow(source: String, label: String,
                                symbol: String) -> some View {
-        let rule = store.pushRules[source]
-        let enabled = rule?.enabled != false
-        let channel = rule?.channel ?? "auto"
+        let enabled = store.pushRules[source]?.enabled != false
         return HStack(spacing: 12) {
             Image(systemName: symbol)
                 .font(.system(size: 14, weight: .medium))
@@ -261,24 +233,10 @@ struct AdminView: View {
                 .foregroundStyle(enabled ? YangTheme.text
                                          : YangTheme.secondary)
             Spacer(minLength: 8)
-            if enabled {
-                Picker("", selection: Binding(
-                    get: { channel },
-                    set: { store.setPushRule(
-                        source: source, enabled: true,
-                        channel: $0) })) {
-                    Text("跟随").tag("auto")
-                    Text("YANG").tag("yang")
-                    Text("Bark").tag("bark")
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 168)
-            }
             Toggle("", isOn: Binding(
                 get: { enabled },
                 set: { store.setPushRule(
-                    source: source, enabled: $0,
-                    channel: channel) }))
+                    source: source, enabled: $0) }))
                 .labelsHidden()
                 .tint(YangTheme.accent)
         }

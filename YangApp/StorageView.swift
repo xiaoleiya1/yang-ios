@@ -12,6 +12,9 @@ import UIKit
 ///     No keep-copy option: target=pc deletes the server
 ///     relay copy once the PC ack hash verifies; only the
 ///     explicit server/both targets keep a server copy.
+///     The top-right 自动删服务器副本 switch is that same
+///     contract as a toggle: on = target pc, off = target
+///     both (server copy kept alongside the PC copy).
 /// - GET /api/storage/status
 ///     {online, name, total_bytes, used_bytes, queue_count,
 ///      lan_url, lan_token, ...}
@@ -57,7 +60,9 @@ struct StorageView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let onBack {
-                NativePageHeader(title: "备份存储", onBack: onBack)
+                NativePageHeader(title: "备份存储", onBack: onBack) {
+                    autoDeleteToggle
+                }
             }
             Group {
                 if unlocked == nil {
@@ -81,6 +86,16 @@ struct StorageView: View {
         .navigationTitle(onBack == nil ? "备份存储" : "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
+        .toolbar {
+            // Pushed from Settings the nav bar owns the
+            // top-right corner; the full-screen presentation
+            // puts the same switch in NativePageHeader.
+            if onBack == nil {
+                ToolbarItem(placement: .topBarTrailing) {
+                    autoDeleteToggle
+                }
+            }
+        }
         .task {
             guard unlocked == nil else { return }
             let ok = await YangAPI.ensureSession()
@@ -99,6 +114,30 @@ struct StorageView: View {
         .fullScreenCover(item: $viewerItem) { item in
             StorageViewer(item: item, status: status, toast: toast)
         }
+    }
+
+    /// Top-right switch: PC 确认后自动删服务器副本.
+    /// On = 备份目标 Windows 电脑 (relay copy deleted after
+    /// the PC ack hash verifies); off = 双份 (server copy
+    /// kept). Same server contract as the target list below,
+    /// so the two controls can never disagree.
+    private var autoDeleteToggle: some View {
+        HStack(spacing: 6) {
+            Text("自动删服务器副本")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(YangTheme.text)
+                .lineLimit(1)
+            Toggle("", isOn: Binding(
+                get: { target == "pc" },
+                set: { save(target: $0 ? "pc" : "both") }))
+                .labelsHidden()
+                .tint(YangTheme.accent)
+                .disabled(!settingsLoaded || saving)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .glassCapsule(interactive: false)
+        .accessibilityLabel("自动删服务器副本")
     }
 
     private var content: some View {

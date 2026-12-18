@@ -530,8 +530,8 @@ private struct BackedPreviewSheet: View {
                         .font(.caption)
                         .foregroundStyle(YangTheme.secondary)
                     LazyVGrid(columns: Array(
-                        repeating: GridItem(.flexible(), spacing: 2),
-                        count: 4), spacing: 2) {
+                        repeating: GridItem(.flexible(), spacing: 6),
+                        count: 4), spacing: 6) {
                         ForEach(assets, id: \.localIdentifier) { asset in
                             BackedThumb(asset: asset)
                         }
@@ -576,7 +576,9 @@ private struct BackedThumb: View {
                        alignment: .bottomLeading)
                 .padding(4)
         }
-        .aspectRatio(1, contentMode: .fit).clipped()
+        .aspectRatio(1, contentMode: .fit)
+        .clipShape(RoundedRectangle(
+            cornerRadius: 12, style: .continuous))
         .task(id: asset.localIdentifier) {
             let options = PHImageRequestOptions()
             options.isNetworkAccessAllowed = true

@@ -19,14 +19,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
-        PushManager.shared.requestAuthorizationAndRegister()
+        // Bark-only notifications: no APNs registration, no
+        // queue polling, no keep-alive (2026-12-18).
         PushManager.shared.registerBackgroundRefresh()
-        PushManager.shared.fetchPending()
         // 屏幕常亮 is persisted, but was only applied when the toggle
         // changed in settings, so it silently reset on every launch.
         UIApplication.shared.isIdleTimerDisabled =
             UserDefaults.standard.bool(forKey: "yang-keep-awake")
-        KeepAliveManager.shared.apply()
         // First live status: one long-poll loop feeding the
         // remote-page capsule and the Dynamic Island. Runs
         // from launch so the island is already correct when
@@ -52,38 +51,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // Opening the app: pull anything queued, refresh the widget
         // once, and clear the badge the notifications accumulated.
         application.applicationIconBadgeNumber = 0
-        // Permission may have just been granted in system
-        // Settings; registering again is how the token lands.
-        PushManager.shared.requestAuthorizationAndRegister()
-        PushManager.shared.fetchPending()
         WidgetCenter.shared.reloadAllTimelines()
-        KeepAliveManager.shared.apply()
         Task { @MainActor in FirstStatusStore.shared.start() }
-    }
-
-    func application(
-        _ application: UIApplication,
-        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
-        fetchCompletionHandler completionHandler:
-            @escaping (UIBackgroundFetchResult) -> Void
-    ) {
-        PushManager.shared.fetchPending { success in
-            completionHandler(success ? .newData : .failed)
-        }
-    }
-
-    func application(
-        _ application: UIApplication,
-        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
-    ) {
-        PushManager.shared.didRegister(deviceToken: deviceToken)
-    }
-
-    func application(
-        _ application: UIApplication,
-        didFailToRegisterForRemoteNotificationsWithError error: Error
-    ) {
-        print("APNs registration failed: \(error)")
     }
 
     // Show notifications while the app is in the foreground too.

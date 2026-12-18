@@ -523,6 +523,13 @@ private struct RemoteViewer: View {
     @State private var showSlowHint = false
     @State private var viewOnly = false
     @State private var showADBGuide = false
+    /// Android keyboard direct-input: typed text is buffered
+    /// briefly (IME commits arrive in bursts) then sent as
+    /// one agent `text` command; sends are chained so text
+    /// and keys can never overtake each other.
+    @State private var androidTextBuffer = ""
+    @State private var androidTextTask: Task<Void, Never>?
+    @State private var androidSendChain: Task<Void, Never>?
 
     // Picture zoom (pinch / magnify button), local only.
     @State private var zoomScale: CGFloat = 1
@@ -560,7 +567,7 @@ private struct RemoteViewer: View {
             VStack(spacing: 0) {
                 if !isAndroid { topCapsule }
                 Spacer(minLength: 0)
-                if showKeyboard, !isAndroid {
+                if showKeyboard {
                     keyboardPanel
                 }
             }
@@ -809,35 +816,112 @@ private struct RemoteViewer: View {
     /// immediately, so nothing accumulates on the phone.
     private var keyboardPanel: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 5) {
-                modifierKey("esc") { sendKey("Escape") }
-                stickyKey("shift")
-                stickyKey("ctrl")
-                stickyKey("alt")
-                modifierKey("del") { sendKey("Delete") }
-                modifierKey("tab") { sendKey("Tab") }
-                modifierKey("⌫") { sendKey("Backspace") }
-            }
-            .padding(4)
-            .background(remoteGlass(Capsule(style: .continuous)))
-            RemoteKeyboardField(
-                isFocused: keyboardFocused,
-                onText: { text in
-                    for character in text {
-                        if modifiers.isEmpty {
-                            session.key(String(character))
-                        } else {
-                            sendKey(String(character).lowercased())
-                        }
+            if isAndroid {
+                // Android direct input: no modifier row, just
+                // delete / enter / close above the system
+                // keyboard; committed text goes straight to
+                // the phone as agent `text` commands.
+                HStack(spacing: 5) {
+                    modifierKey("⌫") { sendAndroidKey("delete") }
+                    modifierKey("回车") { sendAndroidKey("enter") }
+                    modifierKey("收起") {
+                        showKeyboard = false
+                        keyboardFocused = false
                     }
-                },
-                onBackspace: { sendKey("Backspace") },
-                onSubmit: { sendKey("Enter") })
-                .frame(height: 1)
-                .opacity(0.01)
+                }
+                .padding(4)
+                .background(remoteGlass(
+                    Capsule(style: .continuous)))
+                RemoteKeyboardField(
+                    isFocused: keyboardFocused,
+                    onText: { queueAndroidText($0) },
+                    onBackspace: { sendAndroidKey("delete") },
+                    onSubmit: { sendAndroidKey("enter") })
+                    .frame(height: 1)
+                    .opacity(0.01)
+            } else {
+                HStack(spacing: 5) {
+                    modifierKey("esc") { sendKey("Escape") }
+                    stickyKey("shift")
+                    stickyKey("ctrl")
+                    stickyKey("alt")
+                    modifierKey("del") { sendKey("Delete") }
+                    modifierKey("tab") { sendKey("Tab") }
+                    modifierKey("⌫") { sendKey("Backspace") }
+                }
+                .padding(4)
+                .background(remoteGlass(
+                    Capsule(style: .continuous)))
+                RemoteKeyboardField(
+                    isFocused: keyboardFocused,
+                    onText: { text in
+                        for character in text {
+                            if modifiers.isEmpty {
+                                session.key(String(character))
+                            } else {
+                                sendKey(String(character)
+                                    .lowercased())
+                            }
+                        }
+                    },
+                    onBackspace: { sendKey("Backspace") },
+                    onSubmit: { sendKey("Enter") })
+                    .frame(height: 1)
+                    .opacity(0.01)
+            }
         }
         .padding(.horizontal, 8)
         .padding(.bottom, 4)
+    }
+
+    private func queueAndroidText(_ text: String) {
+        guard !viewOnly else { return }
+        androidTextBuffer += text
+        androidTextTask?.cancel()
+        androidTextTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            flushAndroidText()
+        }
+    }
+
+    private func flushAndroidText() {
+        androidTextTask?.cancel()
+        androidTextTask = nil
+        let text = androidTextBuffer
+        androidTextBuffer = ""
+        guard !text.isEmpty else { return }
+        enqueueAndroid {
+            _ = try await AgentControl.send(
+                ["type": "text", "text": text], wait: 12)
+        }
+    }
+
+    private func sendAndroidKey(_ key: String) {
+        guard !viewOnly else { return }
+        // Buffered text first, then the key — order matters
+        // for delete/enter right after typing.
+        flushAndroidText()
+        enqueueAndroid {
+            _ = try await AgentControl.send(
+                ["type": "key", "key": key], wait: 12)
+        }
+    }
+
+    private func enqueueAndroid(
+        _ operation: @escaping () async throws -> Void) {
+        let previous = androidSendChain
+        androidSendChain = Task { @MainActor in
+            await previous?.value
+            do {
+                try await operation()
+            } catch {
+                toast.show("安卓输入失败："
+                           + YangAPI.friendly(error))
+                YangAPI.diag("remote_android_text_failed",
+                             YangAPI.friendly(error))
+            }
+        }
     }
 
     private func modifierKey(
@@ -977,17 +1061,26 @@ private struct RemoteViewer: View {
             // keeps only what no capsule covers.
             if isAndroid {
                 if viewOnly {
+                    // 观看模式： picture + zoom only, every
+                    // control entry hidden until ADB pairing
+                    // grants control.
                     Text("观看模式 · 无控制权限")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.orange)
                     chromeButton("wrench.and.screwdriver", "打开 ADB 配对") {
                         showADBGuide = true
                     }
+                } else {
+                    chromeButton("chevron.left", "返回") { session.global("back"); scheduleSideChromeHide() }
+                    chromeButton("house", "主页") { session.global("home"); scheduleSideChromeHide() }
+                    chromeButton("square", "最近任务") { session.global("recents"); scheduleSideChromeHide() }
+                    chromeButton("lock.open", "解锁") { unlockAndroid(); scheduleSideChromeHide() }
+                    chromeButton(showKeyboard ? "keyboard.chevron.compact.down" : "keyboard", showKeyboard ? "收起键盘" : "键盘直输") {
+                        showKeyboard.toggle()
+                        keyboardFocused = showKeyboard
+                        hideSideChrome()
+                    }
                 }
-                chromeButton("chevron.left", "返回") { session.global("back"); scheduleSideChromeHide() }
-                chromeButton("house", "主页") { session.global("home"); scheduleSideChromeHide() }
-                chromeButton("square", "最近任务") { session.global("recents"); scheduleSideChromeHide() }
-                chromeButton("lock.open", "解锁") { unlockAndroid(); scheduleSideChromeHide() }
                 chromeButton(zoomScale > 1.01 ? "magnifyingglass.circle.fill" : "magnifyingglass", zoomScale > 1.01 ? "还原画面" : "放大画面") { toggleZoom(); scheduleSideChromeHide() }
             }
             chromeButton("xmark", "断开", tint: .red) {
@@ -1068,27 +1161,6 @@ private struct RemoteViewer: View {
         withAnimation(YangMotion.spring) {
             showSideChrome = false
         }
-    }
-
-    /// Back / home / recents in ONE compact capsule matching
-    /// the top one (40pt, 18pt icons, 44pt targets), sitting
-    /// just above the bottom safe area instead of three big
-    /// separate pills covering the dock.
-    private var androidNav: some View {
-        HStack(spacing: 0) {
-            capsuleButton(symbol: "chevron.left", label: "返回") {
-                session.global("back")
-            }
-            capsuleButton(symbol: "house", label: "主页") {
-                session.global("home")
-            }
-            capsuleButton(symbol: "square", label: "最近任务") {
-                session.global("recents")
-            }
-        }
-        .padding(.horizontal, 4)
-        .frame(height: 40)
-        .background(remoteGlass(Capsule(style: .continuous)))
     }
 
     // MARK: - Picture + gestures
@@ -1245,7 +1317,7 @@ private struct RemoteViewer: View {
             },
             onPanEnded: { point in
                 panLast = nil
-                guard device != nil, isAndroid,
+                guard device != nil, isAndroid, !viewOnly,
                       let start = touchStart else { return }
                 touchStart = nil
                 let from = normalized(start, in: display)
@@ -1265,6 +1337,7 @@ private struct RemoteViewer: View {
             onTap: { point in
                 guard device != nil else { return }
                 if isAndroid {
+                    guard !viewOnly else { return }
                     let pos = normalized(point, in: display)
                     session.tap(x: pos.x, y: pos.y)
                 } else {
@@ -1297,6 +1370,7 @@ private struct RemoteViewer: View {
                 }
                 guard device != nil else { return }
                 if isAndroid {
+                    guard !viewOnly else { return }
                     let pos = normalized(point, in: display)
                     session.swipe(
                         x1: pos.x, y1: pos.y, x2: pos.x, y2: pos.y,

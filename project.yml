@@ -21,10 +21,7 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UIBackgroundModes:
-          - remote-notification
           - fetch
-          - location
-          - audio
         BGTaskSchedulerPermittedIdentifiers:
           - com.yang.workbench.refresh
         NSLocalNetworkUsageDescription: 用于发现和直连局域网内的电脑与手机
@@ -33,7 +30,6 @@ targets:
         NSFaceIDUsageDescription: 用于验证身份后进入后台
         NSPhotoLibraryUsageDescription: 用于把手机相册自动备份到你的网盘，并清除已备份照片
         NSLocationWhenInUseUsageDescription: 用于天气和日落提醒
-        NSLocationAlwaysAndWhenInUseUsageDescription: 用于后台保活接收通知，以及天气和日落提醒
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSSupportsLiveActivities: true

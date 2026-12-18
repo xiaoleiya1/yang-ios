@@ -474,7 +474,7 @@ struct HomeView: View {
         .onTapGesture {
             if card != .notifications {
                 haptic(); expandedCard = card
-                if card == .greeting || card == .weather { loadDistrict() }
+                if card != .server { loadDistrict() }
             }
         }
     }
@@ -868,6 +868,7 @@ struct HomeView: View {
             }
             .padding(22)
         }
+        .background(YangBackground())
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }

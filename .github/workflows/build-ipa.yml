@@ -9,6 +9,17 @@ jobs:
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
+      - name: Decode icon assets (stored as base64 parts)
+        run: |
+          find . -name '*.png.b64' -print0 | while IFS= read -r -d '' f; do
+            base64 -D -i "$f" -o "${f%.b64}"
+          done
+          find . -name '*.png.b64.part00' -print0 | while IFS= read -r -d '' f; do
+            out="${f%.b64.part00}"
+            cat "${f%.part00}".part* > /tmp/icon.b64
+            base64 -D -i /tmp/icon.b64 -o "$out"
+          done
+          find . -name '*.png' | sort
       - name: Install XcodeGen
         run: |
           curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip

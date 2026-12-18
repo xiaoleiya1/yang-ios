@@ -1,11 +1,10 @@
 import SwiftUI
-import AVFoundation
 import Photos
 import CoreLocation
 import UserNotifications
 import UIKit
 
-/// Settings = this iPhone only: notification/keep-alive and
+/// Settings = this iPhone only: Bark notification and
 /// display switches, the admin entry, permission status and
 /// version. Management lives in 后台， downloads on the web
 /// download page — neither is duplicated here. Entering the
@@ -17,8 +16,8 @@ struct SettingsView: View {
     var onOpenAdmin: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("yang-keepalive-location") private var keepAliveLocation = false
-    @AppStorage("yang-keepalive-audio") private var keepAliveAudio = true
+    @AppStorage(YangGlassCards.storageKey)
+    private var liquidGlassCards = true
     @AppStorage("yang-immersive") private var immersive = false
     @AppStorage("yang-keep-awake") private var keepAwake = false
     @AppStorage("yang-haptics") private var haptics = true
@@ -164,29 +163,13 @@ struct SettingsView: View {
         .yangGroupedCard()
     }
 
-    /// One 本机 card: notification/keep-alive + display switches.
-    /// The notification switch also owns the Live Activity.
+    /// One 本机 card: Bark notification + display switches.
+    /// Notifications are Bark-only — no mode picker, no
+    /// keep-alive toggles (2026-12-18).
     private var localCard: some View {
         SettingsSection("本机") {
-            // Three notification modes, server-stored. 自动 =
-            // online in-app, offline Bark. Bark mode turns the
-            // app's keep-alive/polling fully off.
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 12) {
-                    SettingsRowIcon(symbol: "bell.badge.fill")
-                    Text("通知方式")
-                    Spacer()
-                }
-                Picker("通知方式", selection: Binding(
-                    get: { store.notificationsMode },
-                    set: { store.setNotificationsMode($0) })) {
-                    Text("自动").tag("auto")
-                    Text("YANG软件").tag("yang")
-                    Text("Bark").tag("bark")
-                }
-                .pickerStyle(.segmented)
-            }
-            .padding(.vertical, 8)
+            SettingsValueRow("通知方式", symbol: "bell.badge.fill",
+                             value: "Bark")
             SettingsRowDivider()
             SettingsToggleRow("通知接收", symbol: "bell.fill",
                               isOn: notificationsBinding)
@@ -199,28 +182,9 @@ struct SettingsView: View {
                     .buttonStyle(.plain)
             }
             SettingsRowDivider()
-            SettingsToggleRow("静音音频保活", symbol: "waveform",
-                              isOn: $keepAliveAudio)
-                .onChange(of: keepAliveAudio) { _ in
-                    KeepAliveManager.shared.apply()
-                }
-            SettingsRowDivider()
-            SettingsToggleRow("定位保活", symbol: "location.fill",
-                              isOn: $keepAliveLocation)
-                .onChange(of: keepAliveLocation) { on in
-                    // On + denied used to look enabled while
-                    // doing nothing. Revert with a visible
-                    // reason instead.
-                    let status = CLLocationManager()
-                        .authorizationStatus
-                    if on, status == .denied
-                        || status == .restricted {
-                        keepAliveLocation = false
-                        permissionHint = "定位已拒绝，去系统设置开启"
-                        return
-                    }
-                    KeepAliveManager.shared.apply()
-                }
+            SettingsToggleRow("液态玻璃卡片",
+                              symbol: "rectangle.on.rectangle",
+                              isOn: $liquidGlassCards)
             SettingsRowDivider()
             SettingsToggleRow("沉浸模式",
                               symbol: "rectangle.inset.filled",

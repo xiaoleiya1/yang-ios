@@ -248,28 +248,37 @@ struct YangGlassContainer<Content: View>: View {
     }
 }
 
-extension View {
-    /// Flat card surface: pale #eef7f2 fill, no stroke, no shadow,
-    /// no `glassEffect` — on iOS 26 too. The native glass edge +
-    /// intrinsic shadow are exactly the gray frame the user kept
-    /// seeing around the home big card and tool cards, and they
-    /// cannot be disabled, so large surfaces never use it.
-    /// `tint` overlays a translucent wash (selected / destructive /
-    /// viewer states). `interactive` is accepted for call-site
-    /// compatibility; press feedback comes from the button style.
+/// 液态玻璃卡片开关 (Settings 本机）: on = native Liquid Glass
+/// card over the gradient backdrop, off = flat pale fill.
+/// Default on; read via @AppStorage in the modifier below so
+/// toggling re-renders every card live.
+enum YangGlassCards {
+    static let storageKey = "yang-liquid-glass-cards"
+}
+
+private struct YangGlassCardModifier: ViewModifier {
+    @AppStorage(YangGlassCards.storageKey)
+    private var liquidGlass = true
+    var radius: CGFloat
+    var interactive: Bool
+    var tint: Color?
+
     @ViewBuilder
-    func glassCard(radius: CGFloat = YangLayout.radiusHero, interactive: Bool = false,
-                   tint: Color? = nil) -> some View {
+    func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius,
                                      style: .continuous)
-        if #available(iOS 26.0, *) {
-            glassEffect(
+        if !liquidGlass {
+            content.background(
+                shape.fill(YangTheme.cardFill)
+                    .overlay(shape.fill(tint ?? Color.clear)))
+        } else if #available(iOS 26.0, *) {
+            content.glassEffect(
                 .clear
                     .tint(tint ?? YangTheme.glassTint)
                     .interactive(interactive),
                 in: shape)
         } else {
-            background(
+            content.background(
                 shape.fill(.ultraThinMaterial)
                     .overlay(shape.fill(YangTheme.cardFill))
                     .overlay(shape.fill(tint ?? Color.clear))
@@ -285,6 +294,22 @@ extension View {
                     .shadow(color: YangTheme.sky.opacity(0.18),
                             radius: 18, x: 0, y: 8))
         }
+    }
+}
+
+extension View {
+    /// Flat card surface: pale #eef7f2 fill, no stroke, no shadow,
+    /// no `glassEffect` — on iOS 26 too. The native glass edge +
+    /// intrinsic shadow are exactly the gray frame the user kept
+    /// seeing around the home big card and tool cards, and they
+    /// cannot be disabled, so large surfaces never use it.
+    /// `tint` overlays a translucent wash (selected / destructive /
+    /// viewer states). `interactive` is accepted for call-site
+    /// compatibility; press feedback comes from the button style.
+    func glassCard(radius: CGFloat = YangLayout.radiusHero, interactive: Bool = false,
+                   tint: Color? = nil) -> some View {
+        modifier(YangGlassCardModifier(
+            radius: radius, interactive: interactive, tint: tint))
     }
 
     /// Small floating control surface. iOS 26: native Liquid

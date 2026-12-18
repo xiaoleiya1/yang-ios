@@ -33,8 +33,8 @@ enum AgentControl {
 
 /// Shared live state of what First is doing on the Android
 /// right now. One long-poll loop for the whole app (started at
-/// launch, kept alive in the background by the keep-alive
-/// modes): the remote page renders it as a single capsule and
+/// launch; iOS may suspend it in the background — no
+/// keep-alive): the remote page renders it as a single capsule and
 /// every change is mirrored into the Live Activity, so leaving
 /// the app leaves the same status on the Dynamic Island.
 /// History is deliberately not shown anywhere (2026-12-15 user

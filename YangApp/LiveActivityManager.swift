@@ -3,24 +3,16 @@ import Foundation
 
 /// Owns the YANG Live Activity （灵动岛 / 锁屏实时活动）.
 ///
-/// Lifecycle follows the notification switch （通知接收， the
-/// home bell / settings toggle, mirrored to UserDefaults by
-/// HomeStore): notifications on means the activity runs and
-/// shows 通知接收中 + the latest notification + server state,
-/// so leaving the app leaves the island up; notifications off
-/// ends it, so there is no island. One override: while First
-/// is operating the Android the island shows the live action
-/// instead (and runs even if notifications are off), then
-/// falls back to the notification state when idle. There is no separate
-/// 灵动岛 toggle and keep-alive no longer gates it — the
-/// activity survives leaving the app by itself; keep-alive
-/// only decides how fresh its updates are in the background.
-/// Started and updated locally only — no push, so it works
+/// Bark-only notifications (2026-12-18): the island no longer
+/// mirrors incoming notifications — it runs while First is
+/// operating the Android or an ongoing task (backup / upload /
+/// streaming) is active, and ends when idle. Started and
+/// updated locally only — no push, no keep-alive — so it works
 /// without a paid developer account.
 ///
-/// iOS caps a Live Activity at ~8 hours active; the stale date is
-/// set accordingly and `apply()` (launch / become-active /
-/// settings change) restarts a stale or ended one.
+/// iOS caps a Live Activity at ~8 hours active; the stale date
+/// is set accordingly and `apply()` (launch / become-active)
+/// restarts a stale or ended one.
 final class LiveActivityManager {
     static let shared = LiveActivityManager()
 
@@ -49,26 +41,16 @@ final class LiveActivityManager {
     // (Plain String: the ContentState type itself is iOS 16.1+.)
     private var lastSent: String?
 
-    /// The notification switch, mirrored by HomeStore whenever
-    /// the server confirms it. Defaults on, matching the
-    /// server-side default before the first settings fetch.
-    private var notificationsOn: Bool {
-        UserDefaults.standard.register(
-            defaults: ["yang-notifications-on": true])
-        return UserDefaults.standard.bool(
-            forKey: "yang-notifications-on")
-    }
-
-    /// The activity runs while notifications are on, and also
-    /// while First is operating the Android (even with
-    /// notifications off); idle + notifications off ends it.
+    /// Runs for agent / ongoing work only; idle ends it.
     private var shouldRun: Bool {
-        (notificationsOn && !PushManager.barkMode)
-            || agentBusy || !ongoing.isEmpty
+        // Bark-only: the island no longer mirrors incoming
+        // notifications (nothing polls them in-app); it runs
+        // for First operating the Android and ongoing tasks.
+        agentBusy || !ongoing.isEmpty
     }
 
-    /// Reconcile with the notification switch: start/update
-    /// while notifications are on, end when they are off.
+    /// Reconcile with agent / ongoing state: start/update
+    /// while work is active, end when idle.
     /// Safe to call from any thread. Starting needs the app
     /// in the foreground, so callers apply on launch, on
     /// becoming active, on toggle, and as the app resigns
@@ -86,7 +68,8 @@ final class LiveActivityManager {
         }
     }
 
-    /// New notification landed (PushManager poll / history fetch).
+    /// Latest notification from the history fetch (shown only
+    /// while the island is already up for other work).
     func noteLatest(title: String, body: String) {
         queue.async { [weak self] in
             guard let self else { return }
@@ -113,12 +96,10 @@ final class LiveActivityManager {
 
     /// First started / changed / finished operating the
     /// Android (FirstStatusStore long-poll). Busy takes over
-    /// the island with the live action; idle hands it back to
-    /// the notification state, or ends it when notifications
-    /// are off. Background freshness depends on keep-alive:
-    /// with it on the poll keeps running and updates land
-    /// live; without it iOS may suspend the app and the
-    /// island keeps the last state until the next wake.
+    /// the island with the live action; idle ends it unless an
+    /// ongoing task is active. iOS may suspend the app in the
+    /// background; the island then keeps the last state until
+    /// the next wake.
     func noteAgent(busy: Bool, text: String, since: Double) {
         queue.async { [weak self] in
             guard let self else { return }

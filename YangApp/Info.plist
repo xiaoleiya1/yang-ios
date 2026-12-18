@@ -26,10 +26,7 @@
 	</dict>
 	<key>UIBackgroundModes</key>
 	<array>
-		<string>remote-notification</string>
 		<string>fetch</string>
-		<string>location</string>
-		<string>audio</string>
 	</array>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
@@ -37,8 +34,6 @@
 	</array>
 	<key>NSFaceIDUsageDescription</key>
 	<string>用于验证身份后进入后台</string>
-	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>用于后台保活接收通知，以及位置、天气和日落提醒</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
