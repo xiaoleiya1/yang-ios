@@ -1,0 +1,2348 @@
+import SwiftUI
+import UIKit
+
+/// Native remote control: one merged online-device list (relay +
+/// LAN-discovered, direct connection preferred when a device is on
+/// this network), password-free owner connect, JPEG frame viewer
+/// with mouse-mode control, Android nav keys, share links, the device
+/// area (pairing state, Android forwarding settings, icons
+/// & push records), and the First live-status capsule — all
+/// native, no web admin. One remote picture only: the stream
+/// switch lives on the device card (off = no traffic) and in
+/// the viewer's side capsule, alongside unlock (2026-12-15).
+struct RemoteView: View {
+    var onBack: () -> Void
+
+    @StateObject private var session = RemoteSession()
+    @StateObject private var toast = ToastCenter()
+    @ObservedObject private var lan = LANManager.shared
+    @State private var unlocked: Bool?
+    @State private var sheet: Sheet?
+    @State private var lanTarget: LANManager.Device?
+    @State private var lanCode = ""
+    @State private var shares: [RemoteShare] = []
+    @State private var remarks: [String: String] =
+        UserDefaults.standard.dictionary(
+            forKey: "yang-device-remarks") as? [String: String] ?? [:]
+    @State private var remarkTarget: RemoteSession.Device?
+    @State private var remarkText = ""
+    @State private var showAndroidControl = false
+    @Namespace private var glassNamespace
+
+    private enum Sheet: Identifiable {
+        case share(RemoteSession.Device)
+        var id: String {
+            switch self {
+            case .share(let device): return "share-" + device.id
+            }
+        }
+    }
+
+    struct RemoteShare: Identifiable {
+        var id: String
+        var deviceName: String
+        var expiresAt: Double
+        var url: String?
+        var password: String?
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if session.connected == nil && session.connectingName == nil {
+                NativePageHeader(title: "远程控制", onBack: onBack) {
+                    Text(!session.relayOnline && onlineCount == 0
+                         ? "连接中…"
+                         : onlineCount > 0
+                             ? "\(onlineCount) 台在线"
+                             : "暂无设备")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(YangTheme.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .glassCapsule(interactive: false)
+                }
+            }
+            Group {
+                if unlocked == nil {
+                    Spacer()
+                    ProgressView().tint(YangTheme.secondary)
+                    Spacer()
+                } else if unlocked == false {
+                    AuthGateView(title: "远程控制") {
+                        unlocked = true
+                        start()
+                    }
+                } else if session.connected != nil
+                            || session.connectingName != nil {
+                    RemoteViewer(session: session, toast: toast)
+                } else {
+                    deviceList
+                }
+            }
+        }
+        .background(YangBackground())
+        .toastOverlay(toast)
+        .onAppear { LANManager.shared.startBrowsing() }
+        .task {
+            guard unlocked == nil else { return }
+            let ok = await YangAPI.ensureSession()
+            unlocked = ok
+            if ok { start() }
+        }
+        .onDisappear { session.stop() }
+        .onChange(of: session.message) { message in
+            if let message {
+                toast.show(message)
+                YangAPI.diag("remote_message", message)
+                session.message = nil
+            }
+        }
+        .onChange(of: session.connected) { device in
+            if let device {
+                OngoingStore.shared.set(
+                    id: "streaming", title: "远程投屏",
+                    detail: device.name, priority: 60,
+                    route: "remote")
+            } else {
+                OngoingStore.shared.end(id: "streaming")
+            }
+        }
+        .sheet(item: $sheet) { sheet in
+            switch sheet {
+            case .share(let device):
+                ShareLinkSheet(device: device, toast: toast) {
+                    Task { await loadShares() }
+                }
+                .yangThemeScheme()
+            }
+        }
+        .sheet(isPresented: $showAndroidControl) {
+            AndroidControlSheet(toast: toast)
+                .yangThemeScheme()
+        }
+        .alert("局域网直连",
+               isPresented: Binding(
+                get: { lanTarget != nil },
+                set: { if !$0 { lanTarget = nil } }),
+               presenting: lanTarget) { device in
+            TextField("访问密码（可留空）", text: $lanCode)
+            Button("取消", role: .cancel) { lanCode = "" }
+            Button("直连") {
+                session.connectLAN(device, code: lanCode)
+                lanCode = ""
+            }
+        } message: { device in
+            Text("\(device.name) · \(device.host)，不走服务器。输入被控端访问密码，没有设置则直接连接。")
+        }
+    }
+
+    private func start() {
+        session.startRelay()
+        Task { await loadShares() }
+    }
+
+    // MARK: - Device list
+
+    /// LAN-discovered devices with no relay twin: still online
+    /// devices, shown in the same list instead of a second section.
+    private var lanOnlyDevices: [LANManager.Device] {
+        let relayIds = Set(session.devices.map(\.id))
+        return lan.discovered.filter {
+            $0.deviceId == nil || !relayIds.contains($0.deviceId!)
+        }
+    }
+
+    private var onlineCount: Int {
+        session.devices.count + lanOnlyDevices.count
+    }
+
+    /// Relay devices, LAN-direct ones first (stable within each group).
+    private var sortedDevices: [RemoteSession.Device] {
+        session.devices.enumerated()
+            .sorted {
+                let a = lanMatch(for: $0.element) != nil
+                let b = lanMatch(for: $1.element) != nil
+                return a == b ? $0.offset < $1.offset : a
+            }
+            .map(\.element)
+    }
+
+    private var deviceList: some View {
+        List {
+            if onlineCount == 0 {
+                Text(session.relayOnline ? "暂无设备在线" : "正在连接…")
+                    .font(.subheadline)
+                    .foregroundStyle(YangTheme.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+            }
+            ForEach(sortedDevices) { device in
+                deviceCard(device)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(
+                        top: 6, leading: YangLayout.margin,
+                        bottom: 6, trailing: YangLayout.margin))
+                    .swipeActions(edge: .trailing) {
+                        Button {
+                            remarkTarget = device
+                            remarkText = remarks[device.id] ?? ""
+                        } label: { Label("备注", systemImage: "pencil") }
+                        Button { sheet = .share(device) } label: {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                        }.tint(YangTheme.accent)
+                    }
+            }
+            ForEach(lanOnlyDevices) { device in
+                lanDeviceCard(device)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(
+                        top: 6, leading: YangLayout.margin,
+                        bottom: 6, trailing: YangLayout.margin))
+            }
+            if !shares.isEmpty {
+                Section("分享链接") {
+                    ForEach(shares) { share in shareRow(share) }
+                }
+            }
+            Section {
+                Button { showAndroidControl = true } label: {
+                    HStack(spacing: 12) {
+                        deviceIcon("smartphone")
+                        Text("安卓控制")
+                            .foregroundStyle(YangTheme.text)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(YangTheme.secondary)
+                    }
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(
+                    top: 6, leading: YangLayout.margin,
+                    bottom: 6, trailing: YangLayout.margin))
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .refreshable {
+            session.retryRelay()
+            if lan.unavailable { lan.restartBrowsing() }
+            await loadShares()
+        }
+        .alert("设备备注", isPresented: Binding(
+            get: { remarkTarget != nil },
+            set: { if !$0 { remarkTarget = nil } }),
+            presenting: remarkTarget) { device in
+            TextField("备注名", text: $remarkText)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                let text = remarkText.trimmingCharacters(
+                    in: .whitespaces)
+                if text.isEmpty { remarks[device.id] = nil }
+                else { remarks[device.id] = text }
+                UserDefaults.standard.set(
+                    remarks, forKey: "yang-device-remarks")
+            }
+        }
+    }
+
+    private func deviceIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 20, weight: .medium))
+            .foregroundStyle(YangTheme.accent)
+            .frame(width: 44, height: 44)
+            .background(YangTheme.aurora.opacity(0.5),
+                        in: RoundedRectangle(cornerRadius: 12,
+                                             style: .continuous))
+    }
+
+    /// Quiet LAN marker in the subtitle line (a capsule badge
+    /// crowded the device name); tapping connects directly.
+    private var lanMark: some View {
+        Text("局域网")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(YangTheme.accent)
+    }
+
+    /// Direct connection entry shared by both card kinds: Android
+    /// goes straight in (ticket + consent, relay fallback), Windows
+    /// asks for its access code first (may be empty).
+    private func connectDirect(_ device: LANManager.Device) {
+        if device.isAndroid {
+            session.connectLANAndroid(device)
+        } else {
+            lanTarget = device
+        }
+    }
+
+    private func deviceCard(_ device: RemoteSession.Device) -> some View {
+        let direct = lanMatch(for: device)
+        return HStack(spacing: 12) {
+            deviceIcon(device.kind == "android" ? "iphone" : "display")
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(remarks[device.id] ?? device.name)
+                        .font(.headline)
+                        .foregroundStyle(YangTheme.text)
+                        .lineLimit(1)
+                    
+                }
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(YangTheme.accent)
+                        .frame(width: 7, height: 7)
+                    Text(deviceSubtitle(device))
+                        .font(.caption)
+                        .foregroundStyle(YangTheme.secondary)
+                        .lineLimit(1)
+                    if direct != nil { lanMark }
+                }
+            }
+            Spacer()
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(YangTheme.secondary)
+        }
+        .padding(16)
+        .glassCard(radius: YangLayout.radiusCard, interactive: true)
+        .contentShape(RoundedRectangle(cornerRadius: YangLayout.radiusCard))
+        .onTapGesture {
+            YangAPI.haptic()
+            if let direct {
+                connectDirect(direct)
+            } else {
+                session.connect(to: device)
+            }
+        }
+        .yangGlassID("device-" + device.id, in: glassNamespace)
+    }
+
+    /// Online only on the LAN (not on the relay): same card, same
+    /// list, direct connection on tap.
+    private func lanDeviceCard(_ device: LANManager.Device) -> some View {
+        Button {
+            YangAPI.haptic()
+            connectDirect(device)
+        } label: {
+            HStack(spacing: 12) {
+                deviceIcon(device.isAndroid ? "iphone" : "display")
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(device.name)
+                            .font(.headline)
+                            .foregroundStyle(YangTheme.text)
+                            .lineLimit(1)
+                    }
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(YangTheme.accent)
+                            .frame(width: 7, height: 7)
+                        Text((device.isAndroid ? "安卓" : "Windows")
+                             + " · " + device.host)
+                            .font(.caption)
+                            .foregroundStyle(YangTheme.secondary)
+                            .lineLimit(1)
+                        lanMark
+                    }
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(YangTheme.secondary)
+            }
+            .padding(16)
+            .glassCard(radius: YangLayout.radiusCard, interactive: true)
+        }
+        .buttonStyle(.plain)
+        .yangGlassID("lan-" + device.id, in: glassNamespace)
+    }
+
+    /// LAN-discovered twin of a relay device, matched by the
+    /// device_id in its Bonjour TXT record.
+    private func lanMatch(
+        for device: RemoteSession.Device
+    ) -> LANManager.Device? {
+        lan.discovered.first {
+            $0.deviceId != nil && $0.deviceId == device.id
+        }
+    }
+
+    private func deviceSubtitle(_ device: RemoteSession.Device) -> String {
+        var parts = [device.kindLabel, device.stateLabel]
+        if let w = device.screenW, let h = device.screenH, w > 0 {
+            parts.append("\(w)×\(h)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func shareRow(_ share: RemoteShare) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(share.deviceName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(YangTheme.text)
+                Text(share.url == nil ? "旧链接，请重新生成"
+                     : "至 \(Self.dateText(share.expiresAt))")
+                    .font(.caption)
+                    .foregroundStyle(YangTheme.secondary)
+            }
+            Spacer()
+            if let url = share.url, let password = share.password {
+                Button("复制") {
+                    UIPasteboard.general.string =
+                        "查看链接：\(url)\n访问密码：\(password)"
+                    toast.show("链接和密码已复制")
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(YangTheme.accent)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 7)
+                .glassCapsule()
+                .buttonStyle(.plain)
+            }
+            Button("撤销") {
+                Task { await revokeShare(share) }
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.red)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 7)
+            .glassCapsule(tint: Color.red.opacity(0.14))
+            .buttonStyle(.plain)
+        }
+        .padding(.vertical, YangLayout.rowVertical)
+    }
+
+    // MARK: - Data
+
+    private func loadShares() async {
+        let object: [String: Any]
+        do {
+            object = try await YangAPI.json(
+                "/api/remote/shares", authorized: true)
+        } catch {
+            // Silent failure made existing share links look
+            // like they had vanished.
+            toast.show("分享链接读取失败："
+                       + YangAPI.friendly(error))
+            YangAPI.diag("remote_shares_load_failed",
+                         YangAPI.friendly(error))
+            return
+        }
+        guard let items = object["items"] as? [[String: Any]]
+        else { return }
+        shares = items.compactMap { item in
+            guard let id = item["id"] as? String else { return nil }
+            return RemoteShare(
+                id: id,
+                deviceName: item["device_name"] as? String
+                    ?? item["device_id"] as? String ?? "设备",
+                expiresAt: (item["expires_at"] as? NSNumber)?
+                    .doubleValue ?? 0,
+                url: item["url"] as? String,
+                password: item["password"] as? String)
+        }
+    }
+
+    private func revokeShare(_ share: RemoteShare) async {
+        do {
+            _ = try await YangAPI.json("/api/remote/share/revoke",
+                                       method: "POST",
+                                       body: ["id": share.id],
+                                       authorized: true)
+            toast.show("已撤销")
+            YangAPI.diag("remote_share_revoked")
+        } catch {
+            toast.show("撤销失败：" + YangAPI.friendly(error))
+            YangAPI.diag("remote_share_revoke_failed",
+                         YangAPI.friendly(error))
+        }
+        await loadShares()
+    }
+
+    static func dateText(_ at: Double) -> String {
+        guard at > 0 else { return "" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter.string(from: Date(timeIntervalSince1970: at))
+    }
+}
+
+// MARK: - Viewer
+
+/// Frame viewer, mouse mode only (2026-12-17, like Microsoft
+/// Remote Desktop): one finger slides the pointer, tap = left
+/// click, long press = right click, long-press-then-move =
+/// drag (button held), two fingers scroll, pinch zooms the
+/// picture. No touch/mouse toggle. Android keeps its native
+/// tap / swipe / long-press. Chrome is one compact 40pt
+/// floating capsule at the top centre (magnify / unlock on
+/// Android, magnify / Windows key / keyboard on Windows --
+/// icons only, no labels), one matching bottom capsule for
+/// the Android back / home / recents keys, plus the slim
+/// right-edge handle for device info / disconnect. No action
+/// is duplicated between capsules.
+/// The keyboard button expands a modifier row
+/// (esc/shift/ctrl/alt/del/tab) above the system keyboard;
+/// shift/ctrl/alt are sticky and combine with the next key.
+/// Rotating the phone asks the controlled Windows machine to
+/// switch its display resolution to match the orientation
+/// (portrait 768x1024, landscape 1024x768, by screen ratio
+/// clamped to 3:4...4:3). Coordinates sent to the device are
+/// normalized 0...1 against the picture, zoom or not.
+private struct RemoteViewer: View {
+    @ObservedObject var session: RemoteSession
+    var toast: ToastCenter
+
+    @State private var showSideChrome = false
+    @State private var sideChromeHideTask: Task<Void, Never>?
+    /// Left button currently held by a long-press drag.
+    @State private var mouseDown = false
+    @State private var cursorPos: (x: Double, y: Double) = (0.5, 0.5)
+    @State private var lastMoveAt = Date.distantPast
+    @State private var keyboardText = ""
+    @State private var sentText = ""
+    /// Sticky modifiers from the keyboard row: "shift"/"ctrl"/"alt".
+    @State private var modifiers: Set<String> = []
+    /// 锁屏密码 has no prominent entry: tapping 解锁 when none
+    /// is stored pops this consent guide instead.
+    @State private var showLockGuide = false
+    @State private var showLockSecret = false
+    @State private var showKeyboard = false
+    @FocusState private var keyboardFocused: Bool
+    /// Set when no first frame arrives within 15s, so a stuck
+    /// "connecting" screen says what to check instead of
+    /// spinning silently.
+    @State private var showSlowHint = false
+
+    // Picture zoom (pinch / magnify button), local only.
+    @State private var zoomScale: CGFloat = 1
+    @State private var zoomOffset: CGSize = .zero
+    @State private var pinchActive = false
+    @State private var pinchStartScale: CGFloat = 1
+    @State private var pinchAnchorNorm: (x: Double, y: Double) = (0.5, 0.5)
+    @State private var twoFingerAccum: CGSize = .zero
+
+    // Gesture bookkeeping.
+    @State private var touchStart: CGPoint?
+    @State private var touchStartAt = Date()
+    @State private var panLast: CGPoint?
+    @State private var longPressStart: CGPoint?
+    @State private var longPressDragging = false
+
+    // Orientation -> display resolution request.
+    @State private var viewportSize: CGSize = .zero
+    @State private var fittedRectState: CGRect = .zero
+    @State private var lastDisplayKey: String?
+
+    private var device: RemoteSession.Device? { session.connected }
+    private var isAndroid: Bool { device?.kind == "android" }
+    /// Kind while still connecting (no `connected` yet), for
+    /// the waiting / slow-hint wording only.
+    private var connectingIsAndroid: Bool {
+        isAndroid || session.devices.first {
+            $0.name == session.connectingName
+        }?.kind == "android"
+    }
+
+    var body: some View {
+        ZStack {
+            screen
+            VStack(spacing: 0) {
+                topCapsule
+                Spacer(minLength: 0)
+                if showKeyboard, !isAndroid {
+                    keyboardPanel
+                }
+                if isAndroid {
+                    androidNav.padding(.bottom, 6)
+                }
+            }
+            .padding(.top, 6)
+            .zIndex(2)
+            sideChrome.zIndex(3)
+        }
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .onDisappear {
+            sideChromeHideTask?.cancel()
+            // Never leave the Windows button held down
+            // because the viewer went away mid-drag.
+            if mouseDown {
+                session.mouse("mouse_up", x: cursorPos.x,
+                              y: cursorPos.y)
+                mouseDown = false
+            }
+            longPressDragging = false
+        }
+        .alert("设置锁屏密码？", isPresented: $showLockGuide) {
+            Button("暂不", role: .cancel) {}
+            Button("同意设置") { showLockSecret = true }
+        } message: {
+            Text("安卓锁屏时需要锁屏密码才能自动解锁。同意后设置一次，加密保存在你的服务器，不回显；之后点「解锁」自动使用。")
+        }
+        .sheet(isPresented: $showLockSecret) {
+            VStack(spacing: 0) {
+                LockSecretView(toast: toast)
+                Spacer(minLength: 0)
+            }
+            .padding(YangLayout.margin)
+            .background(YangBackground())
+            .presentationDetents([.medium])
+            .yangThemeScheme()
+        }
+        .onChange(of: session.connected?.id) { _ in
+            // Per-session state: typed-text diff, sticky
+            // modifiers, zoom, cursor, and the display-size
+            // request (a fresh connection needs it re-sent
+            // even at the same orientation).
+            keyboardText = ""
+            sentText = ""
+            modifiers = []
+            zoomScale = 1
+            zoomOffset = .zero
+            cursorPos = (0.5, 0.5)
+            lastDisplayKey = nil
+            requestDisplay(size: viewportSize)
+        }
+        .task(id: slowHintKey) {
+            showSlowHint = false
+            guard session.frame == nil,
+                  session.connectingName != nil
+                      || session.connected != nil
+            else { return }
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled, session.frame == nil
+            else { return }
+            showSlowHint = true
+        }
+    }
+
+    /// Restarts the slow-connect timer whenever the target
+    /// changes or the first frame lands (frame present hides
+    /// the hint again).
+    private var slowHintKey: String {
+        (session.connectingName ?? session.connected?.id ?? "-")
+            + (session.frame == nil ? "|waiting" : "|live")
+    }
+
+    // MARK: - Floating capsules (top / Android bottom)
+
+    /// Deep blue-gray ink #0a1d2b, fixed in both appearances:
+    /// the capsules are near-white glass over the picture, so
+    /// their icons must not flip with the app theme.
+    private var remoteInk: Color {
+        Color(red: 10 / 255, green: 29 / 255, blue: 43 / 255)
+    }
+
+    /// One surface for every floating control: white 92%
+    /// liquid glass micro-tinted sky #6fc2f7 -> mint #5fe0b8,
+    /// hairline highlight, light shadow. Nothing else over
+    /// the picture gets its own white.
+    private func remoteGlass<S: Shape>(_ shape: S) -> some View {
+        shape
+            .fill(Color.white.opacity(0.92))
+            .overlay(shape.fill(LinearGradient(
+                colors: [YangTheme.skyLight.opacity(0.20),
+                         YangTheme.mint.opacity(0.16)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing)))
+            .overlay(shape.stroke(
+                Color.white.opacity(0.65), lineWidth: 0.5))
+            .shadow(color: Color.black.opacity(0.16),
+                    radius: 8, y: 2)
+    }
+
+    /// Compact top capsule, 40pt tall, icons only (18pt
+    /// semibold, 44pt touch targets, no dividers, no text).
+    /// Android: magnify / unlock -- home lives in the bottom
+    /// capsule only. Windows: magnify / Windows key (2x2
+    /// window grid) / keyboard.
+    private var topCapsule: some View {
+        HStack(spacing: 0) {
+            capsuleButton(
+                symbol: zoomScale > 1.01
+                    ? "magnifyingglass.circle.fill" : "magnifyingglass",
+                label: zoomScale > 1.01 ? "还原画面" : "放大画面") {
+                toggleZoom()
+            }
+            if isAndroid {
+                capsuleButton(symbol: "lock.open", label: "解锁") {
+                    unlockAndroid()
+                }
+            } else {
+                capsuleButton(label: "Windows 键",
+                              disabled: device == nil) {
+                    sendKey("Win")
+                } content: {
+                    WindowsGridIcon()
+                        .fill(remoteInk)
+                        .frame(width: 17, height: 17)
+                }
+                capsuleButton(
+                    symbol: showKeyboard
+                        ? "keyboard.chevron.compact.down" : "keyboard",
+                    label: showKeyboard ? "收起键盘" : "键盘",
+                    disabled: device == nil) {
+                    withAnimation(YangMotion.spring) {
+                        showKeyboard.toggle()
+                    }
+                    keyboardFocused = showKeyboard
+                }
+            }
+        }
+        .padding(.horizontal, 4)
+        .frame(height: 40)
+        .background(remoteGlass(Capsule(style: .continuous)))
+    }
+
+    private func capsuleButton(
+        symbol: String, label: String,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        capsuleButton(label: label, disabled: disabled,
+                      action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(remoteInk)
+        }
+    }
+
+    private func capsuleButton<Content: View>(
+        label: String, disabled: Bool = false,
+        action: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        Button {
+            YangAPI.haptic()
+            action()
+        } label: {
+            content()
+                .frame(width: 44, height: 40)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .disabled(disabled)
+        .opacity(disabled ? 0.4 : 1)
+    }
+
+    private func toggleZoom() {
+        withAnimation(YangMotion.spring) {
+            if zoomScale > 1.01 {
+                zoomScale = 1
+                zoomOffset = .zero
+            } else {
+                // 2x centred on the pointer (screen centre
+                // for Android, which has no pointer).
+                zoomScale = 2
+                let focus = isAndroid
+                    ? (x: 0.5, y: 0.5) : cursorPos
+                zoomOffset = clampedOffset(
+                    CGSize(
+                        width: (0.5 - focus.x)
+                            * fittedRectState.width * 2,
+                        height: (0.5 - focus.y)
+                            * fittedRectState.height * 2),
+                    scale: 2, fitted: fittedRectState)
+            }
+        }
+    }
+
+    private func clampedOffset(
+        _ offset: CGSize, scale: CGFloat, fitted: CGRect
+    ) -> CGSize {
+        let maxX = max(0, (scale - 1) * fitted.width / 2)
+        let maxY = max(0, (scale - 1) * fitted.height / 2)
+        return CGSize(
+            width: min(maxX, max(-maxX, offset.width)),
+            height: min(maxY, max(-maxY, offset.height)))
+    }
+
+    /// Unlock the Android with the stored lock secret, via
+    /// the agent channel — part of remote control itself.
+    private func unlockAndroid() {
+        Task {
+            // No stored secret -> guide, don't fail mute.
+            if let object = try? await YangAPI.json(
+                "/api/agent/lock-secret", authorized: true),
+               (object["configured"] as? Bool
+                    ?? object["set"] as? Bool) == false {
+                showLockGuide = true
+                return
+            }
+            do {
+                _ = try await AgentControl.send(
+                    ["type": "unlock"], wait: 15)
+                toast.show("已解锁")
+            } catch {
+                let message = YangAPI.friendly(error)
+                YangAPI.diag("remote_unlock_failed", message)
+                if message.contains("锁屏密码")
+                    || message.contains("未设置") {
+                    showLockGuide = true
+                } else {
+                    toast.show("解锁失败：" + message)
+                }
+            }
+        }
+    }
+
+    // MARK: - Keyboard panel
+
+    /// Modifier row + text field, sitting above the system
+    /// keyboard. shift/ctrl/alt stick until the next key.
+    private var keyboardPanel: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 6) {
+                modifierKey("esc") { sendKey("Escape") }
+                stickyKey("shift")
+                stickyKey("ctrl")
+                stickyKey("alt")
+                modifierKey("del") { sendKey("Delete") }
+                modifierKey("tab") { sendKey("Tab") }
+            }
+            HStack(spacing: 8) {
+                RemoteKeyboardField(
+                    text: $keyboardText,
+                    isFocused: keyboardFocused) {
+                        sendKey("Enter")
+                    }
+                    .onChange(of: keyboardText) { newValue in
+                        sendTyped(newValue)
+                    }
+                    .foregroundStyle(remoteInk)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 40)
+                    .background(remoteInk.opacity(0.05),
+                                in: Capsule())
+                Button("退格") { sendKey("Backspace") }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(remoteInk)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 40)
+                    .background(remoteInk.opacity(0.05),
+                                in: Capsule())
+                    .buttonStyle(.plain)
+            }
+        }
+        .padding(10)
+        .background(remoteGlass(RoundedRectangle(
+            cornerRadius: 20, style: .continuous)))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    private func modifierKey(
+        _ title: String, action: @escaping () -> Void
+    ) -> some View {
+        Button(title) {
+            YangAPI.haptic()
+            action()
+        }
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(remoteInk)
+        .frame(maxWidth: .infinity, minHeight: 40)
+        .contentShape(RoundedRectangle(cornerRadius: 10,
+                                       style: .continuous))
+        .background(remoteInk.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 10,
+                                         style: .continuous))
+        .buttonStyle(.plain)
+    }
+
+    private func stickyKey(_ name: String) -> some View {
+        let active = modifiers.contains(name)
+        return Button(name) {
+            YangAPI.haptic()
+            if active { modifiers.remove(name) }
+            else { modifiers.insert(name) }
+        }
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(active ? Color.white : remoteInk)
+        .frame(maxWidth: .infinity, minHeight: 40)
+        .contentShape(RoundedRectangle(cornerRadius: 10,
+                                       style: .continuous))
+        .background(active ? remoteInk
+                           : remoteInk.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 10,
+                                         style: .continuous))
+        .buttonStyle(.plain)
+        .accessibilityLabel(name + (active ? " 已按下" : ""))
+    }
+
+    /// One key, honouring sticky modifiers: plain `key`, or
+    /// `combo` "ctrl+alt+<key>" (existing combo naming:
+    /// ctrl+c, alt+Tab, win+d). Win alone is combo "win".
+    private func sendKey(_ key: String) {
+        if key == "Win", modifiers.isEmpty {
+            session.combo("win")
+            return
+        }
+        if modifiers.isEmpty {
+            session.key(key)
+        } else {
+            let order = ["ctrl", "alt", "shift"]
+            let mods = order.filter { modifiers.contains($0) }
+            session.combo((mods + [key]).joined(separator: "+"))
+            modifiers = []
+        }
+    }
+
+    private func sendTyped(_ newValue: String) {
+        if newValue.count > sentText.count,
+           newValue.hasPrefix(sentText) {
+            for character in newValue.dropFirst(sentText.count) {
+                if modifiers.isEmpty {
+                    session.key(String(character))
+                } else {
+                    sendKey(String(character).lowercased())
+                }
+            }
+        } else if newValue.count < sentText.count {
+            for _ in 0..<(sentText.count - newValue.count) {
+                sendKey("Backspace")
+            }
+        }
+        sentText = newValue
+    }
+
+    // MARK: - Fullscreen side chrome
+
+    /// Nothing over the picture but the capsules and a slim
+    /// edge handle; tapping it or swiping it left slides the
+    /// panel out from the side. The handle's *touch* area is
+    /// far larger than the visible pill (48x140) so taps land
+    /// on it, not the picture gesture.
+    private var sideChrome: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .topTrailing) {
+                if showSideChrome {
+                    // Compact capsule: only as tall as its
+                    // buttons, gathered in the upper-middle
+                    // of the side -- never a full-height bar.
+                    sidePanel
+                        .padding(.top, geo.size.height * 0.16)
+                        .transition(.move(edge: .trailing)
+                            .combined(with: .opacity))
+                } else {
+                    sideHandle
+                        .frame(maxHeight: .infinity,
+                               alignment: .center)
+                        .transition(.opacity)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .ignoresSafeArea(.container, edges: .all)
+    }
+
+    private var sideHandle: some View {
+        Button {
+            revealSideChrome()
+        } label: {
+            remoteGlass(Capsule(style: .continuous))
+                .frame(width: 5, height: 48)
+                .frame(width: 48, height: 140, alignment: .trailing)
+                .padding(.trailing, 3)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("显示操作")
+        // Swipe-left insurance alongside the tap. Simultaneous,
+        // so it can never swallow the button's own tap.
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 12)
+                .onChanged { value in
+                    if value.translation.width < -16 {
+                        revealSideChrome()
+                    }
+                })
+    }
+
+    /// Device name / stats and the few actions gestures and
+    /// the top capsule don't cover. The whole panel is one
+    /// solid hit area, so no touch on it can fall through to
+    /// the picture gesture and be forwarded.
+    private var sidePanel: some View {
+        VStack(spacing: 6) {
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(device?.name ?? session.connectingName
+                     ?? "远程控制")
+                    .font(.footnote.weight(.semibold))
+                    .lineLimit(1)
+                Text((session.mode == .lan ? "局域网直连"
+                      : "服务器中转")
+                     + (session.statsText.isEmpty
+                        ? "" : " · " + session.statsText))
+                    .font(.caption2)
+                    .foregroundStyle(remoteInk.opacity(0.6))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(remoteInk)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.horizontal, 4)
+            // Android back/home/recents live in the bottom
+            // capsule and unlock in the top one; the panel
+            // keeps only what no capsule covers.
+            chromeButton("xmark", "断开", tint: .red) {
+                sideChromeHideTask?.cancel()
+                showSideChrome = false
+                showKeyboard = false
+                keyboardFocused = false
+                session.disconnectViewer()
+            }
+        }
+        .padding(8)
+        .frame(width: 152)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(remoteGlass(RoundedRectangle(
+            cornerRadius: 20, style: .continuous)))
+        .contentShape(RoundedRectangle(cornerRadius: 20,
+                                       style: .continuous))
+        .padding(.trailing, 8)
+        // Touching the panel (not a button) keeps it up a
+        // little longer instead of forwarding the tap.
+        .onTapGesture { scheduleSideChromeHide() }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    if value.translation.width > 32,
+                       abs(value.translation.height)
+                           < abs(value.translation.width) {
+                        hideSideChrome()
+                    }
+                })
+    }
+
+    private func chromeButton(
+        _ symbol: String, _ title: String,
+        tint: Color? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 14, weight: .semibold))
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+            }
+            .foregroundStyle(tint == nil ? remoteInk : Color.red)
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .contentShape(Capsule())
+            .background(remoteInk.opacity(0.06), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func revealSideChrome() {
+        guard !showSideChrome else {
+            scheduleSideChromeHide()
+            return
+        }
+        YangAPI.haptic()
+        withAnimation(YangMotion.spring) {
+            showSideChrome = true
+        }
+        scheduleSideChromeHide()
+    }
+
+    /// 5 seconds untouched and the capsule slides away again;
+    /// pressing a key or touching the panel restarts it.
+    private func scheduleSideChromeHide() {
+        sideChromeHideTask?.cancel()
+        sideChromeHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            hideSideChrome()
+        }
+    }
+
+    private func hideSideChrome() {
+        sideChromeHideTask?.cancel()
+        withAnimation(YangMotion.spring) {
+            showSideChrome = false
+        }
+    }
+
+    /// Back / home / recents in ONE compact capsule matching
+    /// the top one (40pt, 18pt icons, 44pt targets), sitting
+    /// just above the bottom safe area instead of three big
+    /// separate pills covering the dock.
+    private var androidNav: some View {
+        HStack(spacing: 0) {
+            capsuleButton(symbol: "chevron.left", label: "返回") {
+                session.global("back")
+            }
+            capsuleButton(symbol: "house", label: "主页") {
+                session.global("home")
+            }
+            capsuleButton(symbol: "square", label: "最近任务") {
+                session.global("recents")
+            }
+        }
+        .padding(.horizontal, 4)
+        .frame(height: 40)
+        .background(remoteGlass(Capsule(style: .continuous)))
+    }
+
+    // MARK: - Picture + gestures
+
+    private var screen: some View {
+        GeometryReader { geo in
+            let rect = fittedRect(in: geo.size)
+            let display = displayRect(fitted: rect)
+            ZStack {
+                Color.black
+                if let frame = session.frame {
+                    Image(uiImage: frame)
+                        .resizable()
+                        .frame(width: display.width,
+                               height: display.height)
+                        .position(x: display.midX, y: display.midY)
+                }
+                if !isAndroid, session.frame != nil {
+                    Image(systemName: "cursorarrow")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.8), radius: 2)
+                        .position(
+                            x: display.minX
+                                + cursorPos.x * display.width,
+                            y: display.minY
+                                + cursorPos.y * display.height)
+                        .allowsHitTesting(false)
+                }
+                if session.frame == nil {
+                    VStack(spacing: 12) {
+                        ProgressView().tint(.white)
+                        Text(session.connectingHint
+                             ?? (connectingIsAndroid
+                                 ? "等待安卓同意共享…"
+                                 : "正在连接画面…"))
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.85))
+                        if showSlowHint {
+                            Text(connectingIsAndroid
+                                 ? "请在安卓上确认共享"
+                                 : "连接较慢，请检查网络")
+                                .font(.caption)
+                                .foregroundStyle(
+                                    .white.opacity(0.6))
+                        }
+                    }
+                    .allowsHitTesting(false)
+                }
+                RemoteGestureView(callbacks: gestureCallbacks(
+                    fitted: rect, display: display))
+            }
+            .clipped()
+            .onAppear {
+                viewportSize = geo.size
+                fittedRectState = rect
+                requestDisplay(size: geo.size)
+            }
+            .onChange(of: geo.size) { size in
+                viewportSize = size
+                // Rotation (or split-view resize): ask the
+                // controlled end for a matching resolution.
+                requestDisplay(size: size)
+            }
+            .onChange(of: rect) { fittedRectState = $0 }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea(.container, edges: .all)
+    }
+
+    private func fittedRect(in size: CGSize) -> CGRect {
+        let imageSize = session.frame?.size
+            ?? CGSize(width: device?.screenW ?? 1280,
+                      height: device?.screenH ?? 720)
+        guard imageSize.width > 0, imageSize.height > 0,
+              size.width > 0, size.height > 0 else {
+            return CGRect(origin: .zero, size: size)
+        }
+        let scale = min(size.width / imageSize.width,
+                        size.height / imageSize.height)
+        let fitted = CGSize(width: imageSize.width * scale,
+                            height: imageSize.height * scale)
+        return CGRect(x: (size.width - fitted.width) / 2,
+                      y: (size.height - fitted.height) / 2,
+                      width: fitted.width, height: fitted.height)
+    }
+
+    private func displayRect(fitted: CGRect) -> CGRect {
+        let size = CGSize(width: fitted.width * zoomScale,
+                          height: fitted.height * zoomScale)
+        return CGRect(
+            x: fitted.midX + zoomOffset.width - size.width / 2,
+            y: fitted.midY + zoomOffset.height - size.height / 2,
+            width: size.width, height: size.height)
+    }
+
+    private func normalized(_ point: CGPoint,
+                            in rect: CGRect) -> (x: Double, y: Double) {
+        (x: min(1, max(0, Double((point.x - rect.minX) / rect.width))),
+         y: min(1, max(0, Double((point.y - rect.minY) / rect.height))))
+    }
+
+    /// Ask a connected Windows machine to match this phone's
+    /// orientation: long edge 1024, ratio from the viewport
+    /// clamped to 3:4...4:3 (a tall phone gets exactly
+    /// 768x1024 portrait / 1024x768 landscape). Deduped per
+    /// device + size; re-sent on reconnect via lastDisplayKey
+    /// reset. Android's screen is its own: never sent.
+    private func requestDisplay(size: CGSize) {
+        guard let device, device.kind != "android",
+              size.width > 0, size.height > 0 else { return }
+        let portrait = size.height >= size.width
+        let aspect = size.width / size.height
+        let width: Int
+        let height: Int
+        if portrait {
+            let clamped = min(max(aspect, 0.75), 1.0)
+            height = 1024
+            width = Int((1024 * clamped / 2).rounded()) * 2
+        } else {
+            let clamped = min(max(aspect, 1.0), 4.0 / 3.0)
+            width = 1024
+            height = Int((1024 / clamped / 2).rounded()) * 2
+        }
+        let key = "\(device.id)-\(width)x\(height)"
+        guard key != lastDisplayKey else { return }
+        lastDisplayKey = key
+        session.requestDisplaySize(
+            width: width, height: height,
+            orientation: portrait ? "portrait" : "landscape")
+    }
+
+    private func gestureCallbacks(
+        fitted: CGRect, display: CGRect
+    ) -> RemoteGestureCallbacks {
+        RemoteGestureCallbacks(
+            onPanBegan: { point in
+                touchStart = point
+                touchStartAt = Date()
+                panLast = point
+            },
+            onPanChanged: { point in
+                guard let last = panLast else {
+                    panLast = point
+                    return
+                }
+                panLast = point
+                guard device != nil, !isAndroid else { return }
+                // Relative trackpad: finger delta moves the
+                // pointer (1.4x), wherever the finger is.
+                moveCursor(
+                    dx: point.x - last.x, dy: point.y - last.y,
+                    fitted: fitted)
+            },
+            onPanEnded: { point in
+                panLast = nil
+                guard device != nil, isAndroid,
+                      let start = touchStart else { return }
+                touchStart = nil
+                let from = normalized(start, in: display)
+                let to = normalized(point, in: display)
+                guard hypot(to.x - from.x, to.y - from.y) >= 0.02
+                else { return }
+                let heldMs = Int(Date().timeIntervalSince(
+                    touchStartAt) * 1000)
+                session.swipe(
+                    x1: from.x, y1: from.y, x2: to.x, y2: to.y,
+                    durationMs: min(max(heldMs, 80), 2000))
+            },
+            onPanCancelled: {
+                panLast = nil
+                touchStart = nil
+            },
+            onTap: { point in
+                guard device != nil else { return }
+                if isAndroid {
+                    let pos = normalized(point, in: display)
+                    session.tap(x: pos.x, y: pos.y)
+                } else {
+                    session.mouse("tap", x: cursorPos.x,
+                                  y: cursorPos.y)
+                }
+            },
+            onLongPressBegan: { point in
+                longPressStart = point
+                longPressDragging = false
+            },
+            onLongPressChanged: { point in
+                guard device != nil, !isAndroid,
+                      !longPressDragging,
+                      let start = longPressStart,
+                      hypot(point.x - start.x,
+                            point.y - start.y) > 12
+                else { return }
+                // Long press then move = drag: hold the left
+                // button while the pan moves the pointer.
+                longPressDragging = true
+                mouseDown = true
+                session.mouse("mouse_down", x: cursorPos.x,
+                              y: cursorPos.y)
+            },
+            onLongPressEnded: { point in
+                defer {
+                    longPressStart = nil
+                    longPressDragging = false
+                }
+                guard device != nil else { return }
+                if isAndroid {
+                    let pos = normalized(point, in: display)
+                    session.swipe(
+                        x1: pos.x, y1: pos.y, x2: pos.x, y2: pos.y,
+                        durationMs: 600)
+                } else if longPressDragging {
+                    session.mouse("mouse_up", x: cursorPos.x,
+                                  y: cursorPos.y)
+                    mouseDown = false
+                } else {
+                    // Stationary long press = right click.
+                    session.mouse("tap", x: cursorPos.x,
+                                  y: cursorPos.y, button: 2)
+                }
+            },
+            onLongPressCancelled: {
+                if longPressDragging {
+                    session.mouse("mouse_up", x: cursorPos.x,
+                                  y: cursorPos.y)
+                    mouseDown = false
+                }
+                longPressStart = nil
+                longPressDragging = false
+            },
+            onTwoFingerPan: { delta in
+                guard device != nil, !pinchActive else { return }
+                twoFingerAccum.width += delta.width
+                twoFingerAccum.height += delta.height
+                // One wheel notch per 28pt of travel; fingers
+                // up scrolls down, like a trackpad.
+                while twoFingerAccum.height <= -28 {
+                    twoFingerAccum.height += 28
+                    scroll(delta: -120, deltaX: 0)
+                }
+                while twoFingerAccum.height >= 28 {
+                    twoFingerAccum.height -= 28
+                    scroll(delta: 120, deltaX: 0)
+                }
+                while twoFingerAccum.width <= -28 {
+                    twoFingerAccum.width += 28
+                    scroll(delta: 0, deltaX: -120)
+                }
+                while twoFingerAccum.width >= 28 {
+                    twoFingerAccum.width -= 28
+                    scroll(delta: 0, deltaX: 120)
+                }
+            },
+            onPinchBegan: { point in
+                pinchActive = true
+                pinchStartScale = zoomScale
+                pinchAnchorNorm = normalized(point, in: display)
+                twoFingerAccum = .zero
+            },
+            onPinchChanged: { scale, point in
+                let newScale = min(4, max(1, pinchStartScale * scale))
+                zoomScale = newScale
+                // Keep the pinched picture point under the
+                // fingers as the picture grows/shrinks.
+                let size = CGSize(
+                    width: fitted.width * newScale,
+                    height: fitted.height * newScale)
+                let minX = point.x - pinchAnchorNorm.x * size.width
+                let minY = point.y - pinchAnchorNorm.y * size.height
+                zoomOffset = clampedOffset(
+                    CGSize(
+                        width: minX + size.width / 2 - fitted.midX,
+                        height: minY + size.height / 2 - fitted.midY),
+                    scale: newScale, fitted: fitted)
+            },
+            onPinchEnded: {
+                pinchActive = false
+                twoFingerAccum = .zero
+                if zoomScale < 1.05 {
+                    withAnimation(YangMotion.spring) {
+                        zoomScale = 1
+                        zoomOffset = .zero
+                    }
+                }
+            })
+    }
+
+    private func scroll(delta: Int, deltaX: Int) {
+        if isAndroid {
+            // No wheel on Android: a short centre swipe.
+            if delta != 0 {
+                session.swipe(
+                    x1: 0.5, y1: delta < 0 ? 0.65 : 0.35,
+                    x2: 0.5, y2: delta < 0 ? 0.35 : 0.65,
+                    durationMs: 200)
+            }
+        } else {
+            session.wheel(delta: delta, deltaX: deltaX,
+                          x: cursorPos.x, y: cursorPos.y)
+        }
+    }
+
+    private func moveCursor(dx: CGFloat, dy: CGFloat,
+                            fitted: CGRect) {
+        guard fitted.width > 0, fitted.height > 0 else { return }
+        cursorPos = (
+            x: min(1, max(0, cursorPos.x
+                + Double(dx / fitted.width) * 1.4)),
+            y: min(1, max(0, cursorPos.y
+                + Double(dy / fitted.height) * 1.4)))
+        if Date().timeIntervalSince(lastMoveAt) > 0.016 {
+            lastMoveAt = Date()
+            session.mouse("mouse_move", x: cursorPos.x,
+                          y: cursorPos.y)
+        }
+        followCursor(fitted: fitted)
+    }
+
+    /// Zoomed in, pan the picture just enough to keep the
+    /// pointer inside the viewport (single finger is the
+    /// pointer, two fingers scroll -- neither pans).
+    private func followCursor(fitted: CGRect) {
+        guard zoomScale > 1.01 else { return }
+        let display = displayRect(fitted: fitted)
+        let point = CGPoint(
+            x: display.minX + cursorPos.x * display.width,
+            y: display.minY + cursorPos.y * display.height)
+        var shift = CGSize.zero
+        let inset: CGFloat = 48
+        if point.x < fitted.minX + inset {
+            shift.width = fitted.minX + inset - point.x
+        } else if point.x > fitted.maxX - inset {
+            shift.width = fitted.maxX - inset - point.x
+        }
+        if point.y < fitted.minY + inset {
+            shift.height = fitted.minY + inset - point.y
+        } else if point.y > fitted.maxY - inset {
+            shift.height = fitted.maxY - inset - point.y
+        }
+        guard shift != .zero else { return }
+        zoomOffset = clampedOffset(
+            CGSize(width: zoomOffset.width + shift.width,
+                   height: zoomOffset.height + shift.height),
+            scale: zoomScale, fitted: fitted)
+    }
+}
+
+/// Windows key glyph: 2x2 rounded squares, drawn (not the
+/// word "Win", not an SF symbol) so it reads as the Windows
+/// key at 17pt inside the top capsule.
+private struct WindowsGridIcon: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let gap = rect.width * 0.12
+        let cell = (rect.width - gap) / 2
+        let radius = cell * 0.28
+        for row in 0..<2 {
+            for column in 0..<2 {
+                let origin = CGPoint(
+                    x: rect.minX + CGFloat(column) * (cell + gap),
+                    y: rect.minY + CGFloat(row) * (cell + gap))
+                path.addRoundedRect(
+                    in: CGRect(origin: origin,
+                               size: CGSize(width: cell,
+                                            height: cell)),
+                    cornerSize: CGSize(width: radius,
+                                       height: radius))
+            }
+        }
+        return path
+    }
+}
+
+// MARK: - Gesture surface
+
+/// UIKit recognizers for what SwiftUI gestures can't express:
+/// one-finger pan (pointer), tap, long press (right click /
+/// drag), two-finger pan (scroll) and pinch (zoom picture).
+/// Transparent and below the chrome, so capsule / panel /
+/// handle touches never reach it.
+private struct RemoteGestureCallbacks {
+    var onPanBegan: (CGPoint) -> Void
+    var onPanChanged: (CGPoint) -> Void
+    var onPanEnded: (CGPoint) -> Void
+    var onPanCancelled: () -> Void
+    var onTap: (CGPoint) -> Void
+    var onLongPressBegan: (CGPoint) -> Void
+    var onLongPressChanged: (CGPoint) -> Void
+    var onLongPressEnded: (CGPoint) -> Void
+    var onLongPressCancelled: () -> Void
+    var onTwoFingerPan: (CGSize) -> Void
+    var onPinchBegan: (CGPoint) -> Void
+    var onPinchChanged: (CGFloat, CGPoint) -> Void
+    var onPinchEnded: () -> Void
+}
+
+private struct RemoteGestureView: UIViewRepresentable {
+    var callbacks: RemoteGestureCallbacks
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let coordinator = context.coordinator
+        coordinator.callbacks = callbacks
+
+        let pan = UIPanGestureRecognizer(
+            target: coordinator, action: #selector(Coordinator.pan(_:)))
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = coordinator
+        view.addGestureRecognizer(pan)
+
+        let twoFinger = UIPanGestureRecognizer(
+            target: coordinator,
+            action: #selector(Coordinator.twoFingerPan(_:)))
+        twoFinger.minimumNumberOfTouches = 2
+        twoFinger.maximumNumberOfTouches = 2
+        twoFinger.delegate = coordinator
+        view.addGestureRecognizer(twoFinger)
+
+        let pinch = UIPinchGestureRecognizer(
+            target: coordinator,
+            action: #selector(Coordinator.pinch(_:)))
+        pinch.delegate = coordinator
+        view.addGestureRecognizer(pinch)
+
+        let longPress = UILongPressGestureRecognizer(
+            target: coordinator,
+            action: #selector(Coordinator.longPress(_:)))
+        longPress.minimumPressDuration = 0.45
+        // Mostly still to start (a slow pointer swipe must not
+        // become a drag); once recognized, movement is free.
+        longPress.allowableMovement = 14
+        longPress.delegate = coordinator
+        view.addGestureRecognizer(longPress)
+
+        let tap = UITapGestureRecognizer(
+            target: coordinator, action: #selector(Coordinator.tap(_:)))
+        tap.delegate = coordinator
+        // A tap is only a tap if it didn't turn into a long
+        // press or a pointer swipe.
+        tap.require(toFail: longPress)
+        tap.require(toFail: pan)
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        context.coordinator.callbacks = callbacks
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var callbacks: RemoteGestureCallbacks?
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            // Pointer pan + long press (drag), and two-finger
+            // scroll + pinch (pinch suppresses scroll while
+            // active). Everything else stays exclusive.
+            let panWithLongPress =
+                (gestureRecognizer is UIPanGestureRecognizer
+                    && other is UILongPressGestureRecognizer)
+                || (gestureRecognizer is UILongPressGestureRecognizer
+                    && other is UIPanGestureRecognizer)
+            let panWithPinch =
+                (gestureRecognizer is UIPanGestureRecognizer
+                    && other is UIPinchGestureRecognizer)
+                || (gestureRecognizer is UIPinchGestureRecognizer
+                    && other is UIPanGestureRecognizer)
+            return panWithLongPress || panWithPinch
+        }
+
+        @objc func pan(_ recognizer: UIPanGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            let point = recognizer.location(in: view)
+            switch recognizer.state {
+            case .began: callbacks?.onPanBegan(point)
+            case .changed: callbacks?.onPanChanged(point)
+            case .ended: callbacks?.onPanEnded(point)
+            case .cancelled, .failed: callbacks?.onPanCancelled()
+            default: break
+            }
+        }
+
+        @objc func twoFingerPan(_ recognizer: UIPanGestureRecognizer) {
+            guard let view = recognizer.view,
+                  recognizer.state == .changed else { return }
+            let translation = recognizer.translation(in: view)
+            recognizer.setTranslation(.zero, in: view)
+            callbacks?.onTwoFingerPan(
+                CGSize(width: translation.x, height: translation.y))
+        }
+
+        @objc func pinch(_ recognizer: UIPinchGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            let point = recognizer.location(in: view)
+            switch recognizer.state {
+            case .began: callbacks?.onPinchBegan(point)
+            case .changed:
+                callbacks?.onPinchChanged(recognizer.scale, point)
+            case .ended, .cancelled, .failed:
+                callbacks?.onPinchEnded()
+            default: break
+            }
+        }
+
+        @objc func longPress(_ recognizer: UILongPressGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            let point = recognizer.location(in: view)
+            switch recognizer.state {
+            case .began: callbacks?.onLongPressBegan(point)
+            case .changed: callbacks?.onLongPressChanged(point)
+            case .ended: callbacks?.onLongPressEnded(point)
+            case .cancelled, .failed:
+                callbacks?.onLongPressCancelled()
+            default: break
+            }
+        }
+
+        @objc func tap(_ recognizer: UITapGestureRecognizer) {
+            guard let view = recognizer.view,
+                  recognizer.state == .ended else { return }
+            callbacks?.onTap(recognizer.location(in: view))
+        }
+    }
+}
+
+/// Keyboard field that only reports committed text. A plain
+/// SwiftUI TextField fires onChange for Chinese IME
+/// composition (marked text), which sent the pinyin letters
+/// to the Windows machine before the character was chosen.
+private struct RemoteKeyboardField: UIViewRepresentable {
+    @Binding var text: String
+    var isFocused: Bool
+    var onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UITextField {
+        let field = UITextField()
+        field.delegate = context.coordinator
+        field.placeholder = "输入文字发送到电脑"
+        field.returnKeyType = .send
+        field.autocorrectionType = .no
+        field.autocapitalizationType = .none
+        field.font = .preferredFont(forTextStyle: .body)
+        field.textColor = .black
+        field.addTarget(context.coordinator,
+                        action: #selector(Coordinator.changed(_:)),
+                        for: .editingChanged)
+        return field
+    }
+
+    func updateUIView(_ field: UITextField, context: Context) {
+        context.coordinator.parent = self
+        if field.markedTextRange == nil, field.text != text {
+            field.text = text
+        }
+        // Only act on focus transitions, so tapping the field
+        // directly is not undone by the next update pass.
+        if isFocused, !context.coordinator.wasFocused {
+            field.becomeFirstResponder()
+        } else if !isFocused, context.coordinator.wasFocused {
+            field.resignFirstResponder()
+        }
+        context.coordinator.wasFocused = isFocused
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: RemoteKeyboardField
+        var wasFocused = false
+
+        init(_ parent: RemoteKeyboardField) { self.parent = parent }
+
+        @objc func changed(_ field: UITextField) {
+            guard field.markedTextRange == nil else { return }
+            parent.text = field.text ?? ""
+        }
+
+        func textFieldShouldReturn(_ field: UITextField) -> Bool {
+            parent.onSubmit()
+            return false
+        }
+    }
+}
+
+// MARK: - Share link sheet
+
+private struct ShareLinkSheet: View {
+    var device: RemoteSession.Device
+    var toast: ToastCenter
+    var onCreated: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var minutesChoice = 60
+    @State private var customMinutes = "30"
+    @State private var password = ShareLinkSheet.randomPassword()
+    @State private var resultURL: String?
+    @State private var busy = false
+    @State private var shareItem: ShareURLItem?
+
+    private static func randomPassword() -> String {
+        String(Int.random(in: 100000...999999))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("有效期") {
+                    Picker("有效期", selection: $minutesChoice) {
+                        Text("10 分钟").tag(10)
+                        Text("1 小时").tag(60)
+                        Text("今天内").tag(-1)
+                        Text("自定义").tag(-2)
+                    }
+                    .pickerStyle(.segmented)
+                    if minutesChoice == -2 {
+                        HStack {
+                            Text("分钟数")
+                            Spacer()
+                            TextField("30", text: $customMinutes)
+                                .keyboardType(.numberPad)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 90)
+                        }
+                    }
+                }
+                .listRowBackground(Color.clear.glassCard(radius: YangLayout.radiusRow))
+                .listRowSeparator(.hidden)
+                Section("访问密码") {
+                    HStack {
+                        TextField("至少 6 位", text: $password)
+                            .keyboardType(.numberPad)
+                        Button("换一个") {
+                            password = Self.randomPassword()
+                        }
+                        .foregroundStyle(YangTheme.accent)
+                    }
+                }
+                .listRowBackground(Color.clear.glassCard(radius: YangLayout.radiusRow))
+                .listRowSeparator(.hidden)
+                if let resultURL {
+                    Section("链接") {
+                        Text(resultURL)
+                            .font(.footnote)
+                            .textSelection(.enabled)
+                        Button("复制链接和密码") {
+                            UIPasteboard.general.string =
+                                "查看链接：\(resultURL)\n访问密码：\(password)"
+                            toast.show("链接和密码已复制")
+                        }
+                        Button("分享…") {
+                            shareItem = ShareURLItem(
+                                text: "查看链接：\(resultURL)\n访问密码：\(password)")
+                        }
+                    }
+                    .listRowBackground(Color.clear.glassCard(radius: YangLayout.radiusRow))
+                    .listRowSeparator(.hidden)
+                }
+                Section {
+                    Button {
+                        Task { await create() }
+                    } label: {
+                        Text(busy ? "生成中…" : "生成链接")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .disabled(busy)
+                    .yangGlassButton(prominent: true)
+                }
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+            }
+            .scrollContentBackground(.hidden)
+            .background(YangBackground())
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .foregroundStyle(YangTheme.text)
+            .tint(YangTheme.accent)
+            .navigationTitle("分享 \(device.name)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .sheet(item: $shareItem) { item in
+            ShareSheet(items: [item.text])
+                .yangThemeScheme()
+        }
+    }
+
+    private var minutes: Int {
+        switch minutesChoice {
+        case -1:
+            let end = Calendar.current.date(
+                bySettingHour: 23, minute: 59, second: 0, of: Date())
+                ?? Date()
+            return max(1, Int(end.timeIntervalSinceNow / 60))
+        case -2:
+            return max(1, Int(customMinutes) ?? 30)
+        default:
+            return minutesChoice
+        }
+    }
+
+    private func create() async {
+        guard password.count >= 6 else {
+            toast.show("访问密码至少 6 位")
+            return
+        }
+        busy = true
+        defer { busy = false }
+        do {
+            let object = try await YangAPI.json(
+                "/api/remote/share", method: "POST",
+                body: ["device_id": device.id,
+                       "device_name": device.name,
+                       "minutes": minutes,
+                       "password": password])
+            resultURL = object["url"] as? String
+            if resultURL == nil {
+                toast.show("生成失败，请稍后重试")
+                YangAPI.diag("remote_share_create_failed",
+                             "no url in response")
+                return
+            }
+            YangAPI.diag("remote_share_created",
+                         "minutes=\(minutes)")
+            onCreated()
+        } catch {
+            toast.show("生成失败：" + YangAPI.friendly(error))
+            YangAPI.diag("remote_share_create_failed",
+                         YangAPI.friendly(error))
+        }
+    }
+}
+
+struct ShareURLItem: Identifiable {
+    var text: String
+    var id: String { text }
+}
+
+
+// MARK: - Android control (二级菜单, moved from 后台 2026-12-17)
+
+/// Pairing + config status and the entry into 通知控制.
+/// Kept behind one 「安卓控制」 row in the device list so the
+/// remote page stays devices-only; 后台 keeps hard settings.
+struct AndroidControlSheet: View {
+    var toast: ToastCenter
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var paired: Bool?
+    @State private var pairedAt: Double = 0
+    @State private var pending: Bool?
+    @State private var loadFailed = false
+    @State private var appliedAtMs: Double = 0
+    @State private var updatedAtMs: Double = 0
+    @State private var showSettings = false
+    @State private var showLockSecret = false
+    @State private var lockConfigured: Bool?
+
+    private var appliedText: String {
+        if pending == true {
+            return "待安卓领取 · 保存于 "
+                + RemoteView.dateText(updatedAtMs / 1000)
+        }
+        if appliedAtMs > 0 {
+            return "已生效 · 安卓于 "
+                + RemoteView.dateText(appliedAtMs / 1000) + " 应用"
+        }
+        if pending == false { return "已生效" }
+        return loadFailed ? "读取失败" : "读取中…"
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    row("配对状态", paired == true
+                        ? "已配对" + (pairedAt > 0
+                            ? " · " + RemoteView.dateText(pairedAt) : "")
+                        : paired == false
+                            ? "尚未配对，在安卓点「请求配对」"
+                            : loadFailed ? "读取失败" : "读取中…")
+                    row("配置状态", appliedText)
+                    Button { showSettings = true } label: {
+                        HStack {
+                            Text("通知控制")
+                                .foregroundStyle(YangTheme.text)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(YangTheme.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    // Deliberately inconspicuous: lock secret is
+                    // guided by popup when unlocking needs it;
+                    // this footnote is only for changing it.
+                    Button { showLockSecret = true } label: {
+                        HStack {
+                            Text("锁屏密码")
+                                .font(.caption)
+                                .foregroundStyle(YangTheme.secondary)
+                            Spacer()
+                            Text(lockConfigured == true ? "已设置"
+                                 : lockConfigured == false ? "未设置"
+                                 : "")
+                                .font(.caption)
+                                .foregroundStyle(YangTheme.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .listRowBackground(
+                    Color.clear.glassCard(radius: YangLayout.radiusRow))
+                .listRowSeparator(.hidden)
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(YangBackground())
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .foregroundStyle(YangTheme.text)
+            .tint(YangTheme.accent)
+            .navigationTitle("安卓控制")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .refreshable { await load() }
+        }
+        .presentationDetents([.medium, .large])
+        .sheet(isPresented: $showSettings,
+               onDismiss: { Task { await load() } }) {
+            AndroidSettingsSheet(toast: toast)
+                .yangThemeScheme()
+        }
+        .sheet(isPresented: $showLockSecret,
+               onDismiss: { Task { await load() } }) {
+            VStack(spacing: 0) {
+                LockSecretView(toast: toast)
+                Spacer(minLength: 0)
+            }
+            .padding(YangLayout.margin)
+            .background(YangBackground())
+            .presentationDetents([.medium])
+            .yangThemeScheme()
+        }
+        .task { await load() }
+    }
+
+    private func row(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title).foregroundStyle(YangTheme.text)
+            Spacer()
+            Text(value)
+                .font(.caption)
+                .foregroundStyle(YangTheme.secondary)
+        }
+    }
+
+    private func load() async {
+        loadFailed = false
+        if let config = try? await YangAPI.json(
+            "/api/android/config", authorized: true) {
+            pending = config["pending"] as? Bool
+            appliedAtMs = (config["applied_at"] as? NSNumber)?
+                .doubleValue ?? 0
+            updatedAtMs = (config["updated_at"] as? NSNumber)?
+                .doubleValue ?? 0
+        } else {
+            loadFailed = true
+        }
+        if let secret = try? await YangAPI.json(
+            "/api/agent/lock-secret", authorized: true) {
+            lockConfigured = secret["configured"] as? Bool
+                ?? secret["set"] as? Bool
+        }
+        if let object = try? await YangAPI.json(
+            "/api/devices/status", authorized: true) {
+            paired = object["android_paired"] as? Bool
+            pairedAt = (object["android_at"] as? NSNumber)?
+                .doubleValue ?? 0
+        } else {
+            loadFailed = true
+        }
+    }
+}
+
+// MARK: - Android settings sheet
+
+/// Android forwarding settings, synced through the cloud config
+/// (GET/POST /api/android/config, same as the web backend's
+/// 「安卓」section): master switch, title template, keyword
+/// filter, long-alert keywords, per-app switches (app list
+/// reported by the phone), the applied receipt Android reports back (`pending` /
+/// `applied_at` in the config reply; the receipt itself is
+/// POST /api/android/config/applied, Android-token only).
+struct AndroidSettingsSheet: View {
+    var toast: ToastCenter
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var template = "{软件} · {标题}"
+    @State private var keywordMode = "block"
+    @State private var keywords: [String] = []
+    @State private var longKeywords: [String] = []
+    @State private var disabledApps: Set<String> = []
+    @State private var apps: [AndroidApp] = []
+    @State private var newKeyword = ""
+    @State private var newLongKeyword = ""
+    @State private var appSearch = ""
+    @State private var enabled = true
+    @State private var pending: Bool?
+    @State private var appliedAtMs: Double = 0
+    @State private var updatedAtMs: Double = 0
+    @State private var status = "读取中…"
+    @State private var saving = false
+
+    struct AndroidApp: Identifiable {
+        var pkg: String
+        var name: String
+        var system: Bool
+        var id: String { pkg }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("通知转发") {
+                    Toggle("通知总开关", isOn: Binding(
+                        get: { enabled },
+                        set: { value in
+                            enabled = value
+                            Task { await saveEnabled(value) }
+                        }))
+                        .tint(YangTheme.accent)
+                }
+                .listRowBackground(Color.clear.glassCard(radius: YangLayout.radiusRow))
+                .listRowSeparator(.hidden)
+
+                Section("通知模板") {
+                    TextField("{软件} · {标题}", text: $template)
+                    Text("可用占位：{软件}、{标题}、{内容}")
+                        .font(.footnote)
+                        .foregroundStyle(YangTheme.secondary)
+                }
+                .listRowBackground(Color.clear.glassCard(radius: YangLayout.radiusRow))
+                .listRowSeparator(.hidden)
+
+                Section("关键词过滤") {
+                    Picker("模式", selection: $keywordMode) {
+                        Text("屏蔽含关键词").tag("block")
+                        Text("只转发含关键词").tag("allow")
+                    }
+                    .pickerStyle(.segmented)
+                    keywordEditor(title: "关键词", values: $keywords,
+                                  draft: $newKeyword)
+                }
+                .listRowBackground(Color.clear.glassCard(radius: YangLayout.radiusRow))
+                .listRowSeparator(.hidden)
+
+                Section("长提醒关键词") {
+                    keywordEditor(title: "长提醒", values: $longKeywords,
+                                  draft: $newLongKeyword)
+                    Text("含这些词的通知会重复提醒")
+                        .font(.footnote)
+                        .foregroundStyle(YangTheme.secondary)
+                }
+                .listRowBackground(Color.clear.glassCard(radius: YangLayout.radiusRow))
+                .listRowSeparator(.hidden)
+
+                Section {
+                    Button {
+                        Task { await save() }
+                    } label: {
+                        Text(saving ? "保存中…" : "保存设置")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .disabled(saving)
+                    .yangGlassButton(prominent: true)
+                    Text(status.isEmpty ? appliedText : status)
+                        .font(.footnote)
+                        .foregroundStyle(YangTheme.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+
+                Section("软件开关") {
+                    TextField("搜索软件", text: $appSearch)
+                    if apps.isEmpty {
+                        Text(status == "读取中…"
+                             ? "正在读取软件列表…"
+                             : "暂无软件列表，打开安卓 YANG 后自动上报")
+                            .font(.footnote)
+                            .foregroundStyle(YangTheme.secondary)
+                    }
+                    appGroup("个人软件", system: false)
+                    appGroup("系统软件", system: true)
+                }
+                .listRowBackground(Color.clear.glassCard(radius: YangLayout.radiusRow))
+                .listRowSeparator(.hidden)
+            }
+            .scrollContentBackground(.hidden)
+            .background(YangBackground())
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .foregroundStyle(YangTheme.text)
+            .tint(YangTheme.accent)
+            .navigationTitle("安卓设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .task { await load() }
+    }
+
+    @ViewBuilder
+    private func keywordEditor(title: String,
+                               values: Binding<[String]>,
+                               draft: Binding<String>) -> some View {
+        ForEach(values.wrappedValue, id: \.self) { value in
+            HStack {
+                Text(value)
+                Spacer()
+                Button {
+                    values.wrappedValue.removeAll { $0 == value }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(YangTheme.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("删除 \(value)")
+            }
+        }
+        HStack {
+            TextField("添加\(title)", text: draft)
+                .submitLabel(.done)
+                .onSubmit { addKeyword(values, draft) }
+            Button("添加") { addKeyword(values, draft) }
+                .foregroundStyle(YangTheme.accent)
+        }
+    }
+
+    private func addKeyword(_ values: Binding<[String]>,
+                            _ draft: Binding<String>) {
+        let value = draft.wrappedValue
+            .trimmingCharacters(in: .whitespaces)
+        guard !value.isEmpty else { return }
+        if !values.wrappedValue.contains(value) {
+            values.wrappedValue.append(value)
+        }
+        draft.wrappedValue = ""
+    }
+
+    @ViewBuilder
+    private func appGroup(_ title: String, system: Bool) -> some View {
+        let query = appSearch.trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        let items = apps.filter { app in
+            app.system == system
+                && (query.isEmpty
+                    || app.name.lowercased().contains(query)
+                    || app.pkg.lowercased().contains(query))
+        }
+        if !items.isEmpty {
+            Text("\(title) · \(items.count)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(YangTheme.secondary)
+            ForEach(items) { app in
+                HStack(spacing: 12) {
+                    AsyncImage(
+                        url: YangAPI.url("/api/icons/\(app.pkg).png")) {
+                        phase in
+                        if let image = phase.image {
+                            image.resizable().scaledToFill()
+                        } else {
+                            YangTheme.aurora
+                        }
+                    }
+                    .frame(width: 34, height: 34)
+                    .clipShape(RoundedRectangle(cornerRadius: 9,
+                                                style: .continuous))
+                    Text(app.name)
+                        .lineLimit(1)
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { !disabledApps.contains(app.pkg) },
+                        set: { on in
+                            let before = disabledApps
+                            if on {
+                                disabledApps.remove(app.pkg)
+                            } else {
+                                disabledApps.insert(app.pkg)
+                            }
+                            Task {
+                                await saveDisabledApps(
+                                    revertingTo: before)
+                            }
+                        }))
+                    .labelsHidden()
+                }
+            }
+        }
+    }
+
+    /// Same wording as the web backend's applied-status line.
+    private var appliedText: String {
+        if pending == true {
+            return "待安卓领取 · 保存于 \(Self.msText(updatedAtMs))"
+        }
+        if appliedAtMs > 0 {
+            return "已生效 · 安卓于 \(Self.msText(appliedAtMs)) 应用"
+        }
+        return pending == false ? "已生效" : "读取中…"
+    }
+
+    private static func msText(_ ms: Double) -> String {
+        guard ms > 0 else { return "" }
+        return RemoteView.dateText(ms / 1000)
+    }
+
+    private func load() async {
+        do {
+            let config = try await YangAPI.json("/api/android/config",
+                                                authorized: true)
+            apply(config)
+            status = ""
+        } catch {
+            status = "读取失败：" + YangAPI.friendly(error)
+            YangAPI.diag("notify_config_load_failed",
+                         YangAPI.friendly(error))
+        }
+        if let object = try? await YangAPI.json("/api/android/apps", authorized: true),
+           let items = object["items"] as? [[String: Any]] {
+            apps = items.compactMap { item in
+                guard let pkg = item["pkg"] as? String else { return nil }
+                return AndroidApp(
+                    pkg: pkg,
+                    name: item["name"] as? String ?? pkg,
+                    system: item["system"] as? Bool == true)
+            }
+        } else if status.isEmpty {
+            status = "软件列表读取失败"
+        }
+    }
+
+    /// Status fields only: refreshing / toggling must not
+    /// clobber template or keyword edits not yet saved.
+    private func applyStatus(_ config: [String: Any]) {
+        enabled = config["enabled"] as? Bool ?? enabled
+        pending = config["pending"] as? Bool
+        appliedAtMs = (config["applied_at"] as? NSNumber)?
+            .doubleValue ?? 0
+        updatedAtMs = (config["updated_at"] as? NSNumber)?
+            .doubleValue ?? 0
+    }
+
+    private func apply(_ config: [String: Any]) {
+        applyStatus(config)
+        template = config["template"] as? String ?? template
+        keywordMode = config["keyword_mode"] as? String ?? "block"
+        keywords = config["keywords"] as? [String] ?? []
+        longKeywords = config["long_keywords"] as? [String] ?? []
+        disabledApps = Set(config["disabled_apps"] as? [String] ?? [])
+    }
+
+    private func save() async {
+        guard !template.trimmingCharacters(
+            in: .whitespaces).isEmpty else {
+            status = "通知模板不能为空"
+            return
+        }
+        saving = true
+        defer { saving = false }
+        do {
+            let config = try await YangAPI.json(
+                "/api/android/config", method: "POST",
+                body: ["template": template
+                        .trimmingCharacters(in: .whitespaces),
+                       "keyword_mode": keywordMode,
+                       "keywords": keywords,
+                       "long_keywords": longKeywords,
+                       "disabled_apps": Array(disabledApps)],
+                authorized: true)
+            apply(config)
+            status = ""
+            toast.show("已保存，安卓自动同步")
+            YangAPI.diag("notify_config_saved")
+        } catch {
+            status = "保存失败：" + YangAPI.friendly(error)
+            YangAPI.diag("notify_config_save_failed",
+                         YangAPI.friendly(error))
+        }
+    }
+
+    private func saveEnabled(_ value: Bool) async {
+        do {
+            let config = try await YangAPI.json(
+                "/api/android/config", method: "POST",
+                body: ["enabled": value], authorized: true)
+            applyStatus(config)
+            status = ""
+            toast.show(value ? "通知转发已开启" : "通知转发已关闭")
+        } catch {
+            enabled = !value
+            toast.show("保存失败：" + YangAPI.friendly(error))
+            YangAPI.diag("notify_toggle_failed",
+                         YangAPI.friendly(error))
+        }
+    }
+
+    private func saveDisabledApps(
+        revertingTo before: Set<String>) async {
+        do {
+            let config = try await YangAPI.json(
+                "/api/android/config", method: "POST",
+                body: ["disabled_apps": Array(disabledApps)],
+                authorized: true)
+            disabledApps = Set(config["disabled_apps"] as? [String] ?? [])
+            pending = config["pending"] as? Bool
+            appliedAtMs = (config["applied_at"] as? NSNumber)?
+                .doubleValue ?? appliedAtMs
+            updatedAtMs = (config["updated_at"] as? NSNumber)?
+                .doubleValue ?? updatedAtMs
+            status = ""
+        } catch {
+            // Revert: the toggle must not claim a state the
+            // server never accepted.
+            disabledApps = before
+            status = "保存失败：" + YangAPI.friendly(error)
+            YangAPI.diag("notify_config_save_failed",
+                         YangAPI.friendly(error))
+        }
+    }
+}

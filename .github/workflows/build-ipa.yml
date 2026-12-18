@@ -9,13 +9,11 @@ jobs:
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
-      - name: Unzip source
-        run: unzip -oq yang-ios-staging.zip && rm yang-ios-staging.zip
       - name: Decode icons and inject widget token
         env:
           WIDGET_TOKEN: ${{ secrets.WIDGET_TOKEN }}
         run: |
-          for f in $(find . -name '*.png.b64.part00'); do base=${f%.part00}; cat ${base}.part* > $base; done; find . -name '*.png.b64' | while read f; do base64 -d "$f" > "${f%.b64}"; rm "$f"; done
+          for f in $(find . -name '*.png.b64.part00'); do base=${f%.part00}; cat ${base}.part* > $base; done; find . -name '*.png.b64' | while read f; do base64 -D "$f" > "${f%.b64}"; rm "$f"; done
           if [ -n "$WIDGET_TOKEN" ]; then sed -i '' "s/__WIDGET_TOKEN__/$WIDGET_TOKEN/" YangWidget/YangWidgets.swift; fi
       - name: Install XcodeGen
         run: |

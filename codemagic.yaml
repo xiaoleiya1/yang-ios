@@ -1,0 +1,29 @@
+workflows:
+  yang-ios-unsigned:
+    name: YANG iOS unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: |
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+          /tmp/xcodegen-dist/xcodegen/bin/xcodegen --version
+      - name: Generate project
+        script: /tmp/xcodegen-dist/xcodegen/bin/xcodegen generate
+      - name: Build (unsigned)
+        script: |
+          xcodebuild -project YangApp.xcodeproj -scheme YangApp \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build
+      - name: Package IPA
+        script: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/YangApp.app Payload/
+          zip -r YangApp-unsigned.ipa Payload
+    artifacts:
+      - YangApp-unsigned.ipa

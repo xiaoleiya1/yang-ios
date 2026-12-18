@@ -1,0 +1,223 @@
+import SwiftUI
+
+/// App shell: every screen is native — home, notifications, remote
+/// control, drive, admin. No web view, no JS bridge. Deep links
+/// (notification / widget taps) map onto the native routes;
+/// the pairing approval dialog floats over any screen.
+struct ContentView: View {
+    @StateObject private var store = HomeStore()
+    @ObservedObject private var ongoing = OngoingStore.shared
+    @StateObject private var approvals = ApprovalCenter()
+    @State private var route: Route = .home
+    @State private var activeSheet: Sheet?
+    @State private var browserURL: BrowserURL?
+    @AppStorage("yang-immersive") private var immersive = false
+    /// Day/night preference, switched from the home header
+    /// capsule (no settings row). Auto follows the system.
+    @AppStorage(YangThemeMode.storageKey)
+    private var themeModeRaw = YangThemeMode.auto.rawValue
+
+    private var themeMode: YangThemeMode {
+        YangThemeMode(rawValue: themeModeRaw) ?? .auto
+    }
+
+    enum Route: Equatable {
+        case home
+        case notifications
+        case remote
+        case drive
+        case album
+        case honor
+        case accounting
+        case admin
+    }
+
+    private enum Sheet: Identifiable {
+        case settings
+        var id: Self { self }
+    }
+
+    var body: some View {
+        ZStack {
+            YangBackground()
+            Group {
+                switch route {
+                case .home:
+                    HomeView(
+                        store: store,
+                        onOpenRemote: { route = .remote },
+                        onOpenDrive: { route = .drive },
+                        onOpenAlbum: { route = .album },
+                        onOpenHonor: { route = .honor },
+                        onOpenAccounting: { route = .accounting },
+                        onOpenNotifications: { route = .notifications },
+                        onOpenSettings: { activeSheet = .settings })
+                case .notifications:
+                    NotificationsView(store: store) { route = .home }
+                case .remote:
+                    RemoteView { route = .home }
+                case .drive:
+                    DriveView { route = .home }
+                case .album:
+                    AlbumView { route = .home }
+                case .honor:
+                    HonorView { route = .home }
+                case .accounting:
+                    AccountingView { route = .home }
+                case .admin:
+                    AdminView(store: store) { route = .home }
+                }
+            }
+            .transition(.opacity)
+            // Unified ongoing-task capsule: floats over every
+            // page while something is in progress (backup /
+            // upload / download / streaming / First operating).
+            // On the remote page the agent task is already the
+            // FirstStatusCapsule, so it is not duplicated.
+            // Hidden on the remote page entirely: the list
+            // has FirstStatusCapsule, and the viewer is a
+            // fullscreen picture nothing may overlay (the
+            // streaming task used to float over it). The
+            // island still carries every task there.
+            // Home carries ongoing status in its top-left live
+            // capsule instead; other pages float it here.
+            if let task = ongoing.top, route != .remote,
+               route != .home {
+                VStack {
+                    OngoingCapsule(task: task,
+                                   count: ongoing.tasks.count) {
+                        route = task.route == "album"
+                            ? .album
+                            : task.route == "drive"
+                                ? .drive : .remote
+                    }
+                    Spacer()
+                }
+                .padding(.top, 8)
+                .transition(.move(edge: .top)
+                    .combined(with: .opacity))
+            }
+        }
+        .animation(YangMotion.spring, value: ongoing.top?.id)
+        .animation(YangMotion.page, value: route)
+        .statusBarHidden(immersive)
+        // Home-header day/night preference; auto (nil) follows
+        // the system. The dynamic YangTheme tokens do the rest.
+        .preferredColorScheme(themeMode.colorScheme)
+        .sheet(item: $activeSheet) { _ in
+            SettingsView(store: store) {
+                activeSheet = nil
+                route = .admin
+            }
+            // Sheets don't inherit the presenter's scheme.
+            .yangThemeScheme()
+        }
+        .approvalDialogs(approvals)
+        .inAppBrowser($browserURL)
+        .onAppear {
+            YangAPI.diag("app_launch")
+            approvals.start()
+            if let url = PendingDeepLink.consume() {
+                open(url)
+            }
+        }
+        .onOpenURL { url in open(url) }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .yangOpenURL)) { note in
+            if let url = note.object as? URL { open(url) }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.didBecomeActiveNotification)) { _ in
+            Task { await approvals.poll() }
+        }
+        .onChange(of: approvals.pairRequest?.id) { id in
+            // The approval card renders under any sheet;
+            // bring it to the front instead of letting the
+            // request expire unseen behind settings.
+            if id != nil {
+                activeSheet = nil
+                browserURL = nil
+            }
+        }
+    }
+
+    /// Route an incoming URL (notification tap, widget) onto the
+    /// native screens. The server still sends web-shaped URLs in
+    /// push payloads; they are only ever interpreted, never loaded.
+    private func open(_ url: URL) {
+        _ = PendingDeepLink.consume()
+        // Route changes happen under an open sheet otherwise.
+        activeSheet = nil
+        browserURL = nil
+        // Widget taps: yang://notifications|home|weather|sunset|server
+        if url.scheme == "yang" {
+            switch url.host {
+            case "notifications":
+                route = .notifications
+                store.fetchHistory()
+            case "weather", "sunset", "server":
+                route = .home
+                NotificationCenter.default.post(
+                    name: .yangHomeCard, object: url.host)
+            case "remote": route = .remote
+            case "drive": route = .drive
+            case "album": route = .album
+            case "honor": route = .honor
+            case "accounting":
+                if url.path == "/add" {
+                    let query = URLComponents(url: url,
+                        resolvingAgainstBaseURL: false)?
+                        .queryItems ?? []
+                    LedgerStore.pendingAdd = Dictionary(
+                        query.map { ($0.name, $0.value ?? "") },
+                        uniquingKeysWith: { _, last in last })
+                }
+                route = .accounting
+            case "admin": route = .admin
+            case "settings": activeSheet = .settings
+            default:
+                route = .home
+            }
+            return
+        }
+        // External links (e.g. from a push) browse in-app.
+        if (url.scheme == "http" || url.scheme == "https"),
+           url.host != "113.44.75.227" {
+            browserURL = BrowserURL(url: url)
+            return
+        }
+        let fragment = url.fragment ?? ""
+        if fragment.hasPrefix("pair=") {
+            route = .remote
+            approvals.focus(pairID: String(fragment.dropFirst(5)))
+            return
+        }
+        if fragment.hasPrefix("auth=") {
+            // Legacy web-admin login link: backend is in-app only.
+            route = .admin
+            return
+        }
+        switch url.path {
+        case "", "/":
+            route = .notifications
+            store.fetchHistory()
+        case "/tools/remote/", "/tools/remote":
+            route = .remote
+        case "/tools/drive/", "/tools/drive":
+            route = .drive
+        case "/tools/album/", "/tools/album":
+            route = .album
+        case "/tools/honor/", "/tools/honor":
+            route = .honor
+        case "/tools/accounting/", "/tools/accounting":
+            route = .accounting
+        case "/admin/", "/admin":
+            route = .admin
+        default:
+            // Unknown workbench path: notifications are the safest
+            // landing spot (push taps are about records).
+            route = .notifications
+            store.fetchHistory()
+        }
+    }
+}

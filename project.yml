@@ -1,0 +1,89 @@
+name: YangApp
+options:
+  bundleIdPrefix: com.yang
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  YangApp:
+    type: application
+    platform: iOS
+    sources:
+      - YangApp
+    info:
+      path: YangApp/Info.plist
+      properties:
+        CFBundleDisplayName: YANG
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+          UIImageName: YangLogo
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UIBackgroundModes:
+          - remote-notification
+          - fetch
+          - location
+          - audio
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.yang.workbench.refresh
+        NSLocalNetworkUsageDescription: 用于发现和直连局域网内的电脑与手机
+        NSBonjourServices:
+          - _yang._tcp
+        NSFaceIDUsageDescription: 用于验证身份后进入后台
+        NSPhotoLibraryUsageDescription: 用于把手机相册自动备份到你的网盘，并清除已备份照片
+        NSLocationWhenInUseUsageDescription: 用于天气和日落提醒
+        NSLocationAlwaysAndWhenInUseUsageDescription: 用于后台保活接收通知，以及天气和日落提醒
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSSupportsLiveActivities: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.yang.workbench
+            CFBundleURLSchemes:
+              - yang
+    entitlements:
+      path: YangApp/YangApp.entitlements
+    dependencies:
+      - target: YangWidget
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench
+        MARKETING_VERSION: "2.0"
+        CURRENT_PROJECT_VERSION: "200"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+  YangWidget:
+    type: app-extension
+    platform: iOS
+    # Long-press 编辑小组件 (AppIntentConfiguration) is iOS 17+;
+    # the app itself stays on the global 16.0 floor.
+    deploymentTarget:
+      iOS: "17.0"
+    sources:
+      - YangWidget
+      # Shared design tokens (YangTheme) with the app target.
+      - YangApp/Theme.swift
+      # Live Activity payload shared with the app target.
+      - YangApp/YangActivityAttributes.swift
+    info:
+      path: YangWidget/Info.plist
+      properties:
+        CFBundleDisplayName: YANG
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: YangWidget/YangWidget.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench.widget
+        MARKETING_VERSION: "2.0"
+        CURRENT_PROJECT_VERSION: "200"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
