@@ -302,6 +302,7 @@ struct HomeView: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(YangTheme.text)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                             .contentTransition(.opacity)
                         if let progress = ongoing.top?.progress {
                             ProgressView(value: min(max(progress, 0), 1))
@@ -311,6 +312,11 @@ struct HomeView: View {
                         }
                     }
                 }
+                // Capsule takes only the space left by the
+                // action buttons and truncates its text:
+                // a long greeting+place+weather string used
+                // to force the whole home column wider than
+                // the screen, clipping both edges (5.2).
                 .padding(.leading, 5)
                 .padding(.trailing, 15)
                 .padding(.vertical, 5)
@@ -331,6 +337,7 @@ struct HomeView: View {
                 .yangGlassID("headerCapsule", in: headerGlass)
                 .animation(YangMotion.spring,
                            value: capsuleText)
+                .layoutPriority(0)
 
                 Spacer(minLength: 0)
 
@@ -357,7 +364,9 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, 3)
                 .glassCapsule()
+                .fixedSize(horizontal: true, vertical: false)
                 .yangGlassID("headerActions", in: headerGlass)
+                .layoutPriority(1)
         }
         }
     }
@@ -376,13 +385,12 @@ struct HomeView: View {
 
     // MARK: - Cards
 
-    /// Hand-rolled full-bleed pager: cards are flat fills with
-    /// no shadow to clip. Negative horizontal padding cancels
-    /// the page margin so the neighbouring card rests fully
-    /// off-screen; the margin inset inside each page keeps the
-    /// card itself aligned with the rest of the column. The
-    /// transient card name overlays the card's bottom edge, so
-    /// showing it never pushes the tools below (1.5 jumped).
+    /// Hand-rolled pager sized to the page column: the
+    /// neighbouring card rests fully outside the clipped
+    /// pager bounds. (The old negative-padding full-bleed
+    /// made this child wider than the column, which widened
+    /// the whole home VStack past the screen and clipped
+    /// both edges.)
     private var cardPager: some View {
         GeometryReader { geo in
             ZStack {
@@ -390,7 +398,6 @@ struct HomeView: View {
                         id: \.element) { index, card in
                     if abs(CGFloat(index) - pagePosition) < 1.01 {
                         cardView(card)
-                            .padding(.horizontal, YangLayout.margin)
                             .frame(width: geo.size.width, height: 200)
                             .offset(x: (CGFloat(index) - pagePosition)
                                     * geo.size.width)
@@ -403,7 +410,6 @@ struct HomeView: View {
             .simultaneousGesture(pagerDrag(width: geo.size.width))
         }
         .frame(height: 200)
-        .padding(.horizontal, -YangLayout.margin)
     }
 
     private func pagerDrag(width: CGFloat) -> some Gesture {
@@ -540,6 +546,8 @@ struct HomeView: View {
                             .font(.footnote)
                             .foregroundStyle(YangTheme.secondary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(0)
                         Spacer(minLength: 0)
                         if let weather = store.weather {
                             Image(systemName: weather.symbol)
@@ -557,6 +565,7 @@ struct HomeView: View {
                                     .font(.footnote)
                                     .foregroundStyle(YangTheme.secondary)
                                     .lineLimit(1)
+                                    .truncationMode(.tail)
                             }
                         }
                     }
@@ -1417,12 +1426,14 @@ struct HomeView: View {
                     .font(.headline)
                     .foregroundStyle(YangTheme.text)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 if let description,
                    !description.isEmpty {
                     Text(description)
                         .font(.caption)
                         .foregroundStyle(YangTheme.secondary)
                         .lineLimit(2)
+                        .truncationMode(.tail)
                 }
             }
             .padding(16)
@@ -1509,8 +1520,10 @@ struct NotifyRow: View {
                     .font(compact ? .footnote : .subheadline)
                     .foregroundStyle(YangTheme.secondary)
                     .lineLimit(compact ? 1 : 2)
+                    .truncationMode(.tail)
             }
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(0)
             VStack(alignment: .trailing, spacing: 4) {
                 Text(timeText)
                     .font(.caption)
