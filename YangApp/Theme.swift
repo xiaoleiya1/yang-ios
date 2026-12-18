@@ -54,11 +54,11 @@ enum YangTheme {
     /// Background gradient stops, sky -> mint -> warm, kept
     /// pale in light mode so deep text stays readable:
     /// #e3f1fc / #0a1d2b, then #eef7f2, then #fbf0cd.
-    static let background = dynamic(light: (227, 241, 252),
+    static let background = dynamic(light: (205, 232, 252),
                                     dark: (10, 29, 43))
-    static let backgroundMid = dynamic(light: (238, 247, 242),
+    static let backgroundMid = dynamic(light: (214, 246, 232),
                                        dark: (13, 42, 51))
-    static let backgroundEnd = dynamic(light: (251, 240, 205),
+    static let backgroundEnd = dynamic(light: (253, 238, 190),
                                        dark: (30, 36, 28))
     /// Deep blue-gray text #0a1d2b / #e8f4f8.
     static let text = dynamic(light: (10, 29, 43),
@@ -70,8 +70,11 @@ enum YangTheme {
     /// Flat card fill: pale #eef7f2 / #122a3a. Just enough
     /// tint to separate a card from the gradient base with no
     /// border and no shadow (see the note on `glassCard`).
-    static let cardFill = dynamic(light: (238, 247, 242),
-                                  dark: (18, 42, 58))
+    static let cardFill = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor.white.withAlphaComponent(0.10)
+            : UIColor.white.withAlphaComponent(0.42)
+    })
     /// Hairline color, dividers only — never a card outline.
     static let divider = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
@@ -98,7 +101,7 @@ enum YangTheme {
             ? UIColor(red: 95 / 255, green: 224 / 255,
                       blue: 184 / 255, alpha: 0.14)
             : UIColor(red: 95 / 255, green: 224 / 255,
-                      blue: 184 / 255, alpha: 0.30)
+                      blue: 184 / 255, alpha: 0.38)
     })
     /// Sky wash, paired with `aurora` in the backdrop.
     static let auroraSky = Color(UIColor { traits in
@@ -106,7 +109,7 @@ enum YangTheme {
             ? UIColor(red: 111 / 255, green: 194 / 255,
                       blue: 247 / 255, alpha: 0.14)
             : UIColor(red: 111 / 255, green: 194 / 255,
-                      blue: 247 / 255, alpha: 0.32)
+                      blue: 247 / 255, alpha: 0.42)
     })
     /// Warm-yellow wash, paired with `aurora` in the backdrop.
     static let auroraWarm = Color(UIColor { traits in
@@ -114,7 +117,7 @@ enum YangTheme {
             ? UIColor(red: 245 / 255, green: 207 / 255,
                       blue: 94 / 255, alpha: 0.10)
             : UIColor(red: 245 / 255, green: 207 / 255,
-                      blue: 94 / 255, alpha: 0.28)
+                      blue: 94 / 255, alpha: 0.34)
     })
     /// Light sky tint fed into the native glass material.
     static let glassTint = Color(UIColor { traits in
@@ -254,13 +257,34 @@ extension View {
     /// `tint` overlays a translucent wash (selected / destructive /
     /// viewer states). `interactive` is accepted for call-site
     /// compatibility; press feedback comes from the button style.
+    @ViewBuilder
     func glassCard(radius: CGFloat = YangLayout.radiusHero, interactive: Bool = false,
                    tint: Color? = nil) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius,
                                      style: .continuous)
-        return background(
-            shape.fill(YangTheme.cardFill)
-                .overlay(shape.fill(tint ?? Color.clear)))
+        if #available(iOS 26.0, *) {
+            glassEffect(
+                .clear
+                    .tint(tint ?? YangTheme.glassTint)
+                    .interactive(interactive),
+                in: shape)
+        } else {
+            background(
+                shape.fill(.ultraThinMaterial)
+                    .overlay(shape.fill(YangTheme.cardFill))
+                    .overlay(shape.fill(tint ?? Color.clear))
+                    .overlay(
+                        shape.stroke(
+                            LinearGradient(
+                                colors: [.white.opacity(0.85),
+                                         .white.opacity(0.25),
+                                         YangTheme.sky.opacity(0.35)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing),
+                            lineWidth: 1))
+                    .shadow(color: YangTheme.sky.opacity(0.18),
+                            radius: 18, x: 0, y: 8))
+        }
     }
 
     /// Small floating control surface. iOS 26: native Liquid
