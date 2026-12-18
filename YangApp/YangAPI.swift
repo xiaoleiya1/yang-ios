@@ -561,7 +561,10 @@ struct NativePageHeader<Trailing: View>: View {
             Text(title)
                 .font(.headline)
                 .foregroundStyle(YangTheme.text)
-            Spacer()
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(0)
+            Spacer(minLength: 8)
             trailing()
         }
         .padding(.horizontal, YangLayout.margin)
