@@ -509,8 +509,6 @@ private struct RemoteViewer: View {
     @State private var mouseDown = false
     @State private var cursorPos: (x: Double, y: Double) = (0.5, 0.5)
     @State private var lastMoveAt = Date.distantPast
-    @State private var keyboardText = ""
-    @State private var sentText = ""
     /// Sticky modifiers from the keyboard row: "shift"/"ctrl"/"alt".
     @State private var modifiers: Set<String> = []
     /// 锁屏密码 has no prominent entry: tapping 解锁 when none
@@ -606,8 +604,6 @@ private struct RemoteViewer: View {
             // modifiers, zoom, cursor, and the display-size
             // request (a fresh connection needs it re-sent
             // even at the same orientation).
-            keyboardText = ""
-            sentText = ""
             modifiers = []
             zoomScale = 1
             zoomOffset = .zero
@@ -807,47 +803,41 @@ private struct RemoteViewer: View {
 
     // MARK: - Keyboard panel
 
-    /// Modifier row + text field, sitting above the system
-    /// keyboard. shift/ctrl/alt stick until the next key.
+    /// Slim modifier row only -- no input board. The text
+    /// field is invisible; committed characters go straight
+    /// to the computer as they are typed and are cleared
+    /// immediately, so nothing accumulates on the phone.
     private var keyboardPanel: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
+        VStack(spacing: 0) {
+            HStack(spacing: 5) {
                 modifierKey("esc") { sendKey("Escape") }
                 stickyKey("shift")
                 stickyKey("ctrl")
                 stickyKey("alt")
                 modifierKey("del") { sendKey("Delete") }
                 modifierKey("tab") { sendKey("Tab") }
+                modifierKey("⌫") { sendKey("Backspace") }
             }
-            HStack(spacing: 8) {
-                RemoteKeyboardField(
-                    text: $keyboardText,
-                    isFocused: keyboardFocused) {
-                        sendKey("Enter")
+            .padding(4)
+            .background(remoteGlass(Capsule(style: .continuous)))
+            RemoteKeyboardField(
+                isFocused: keyboardFocused,
+                onText: { text in
+                    for character in text {
+                        if modifiers.isEmpty {
+                            session.key(String(character))
+                        } else {
+                            sendKey(String(character).lowercased())
+                        }
                     }
-                    .onChange(of: keyboardText) { newValue in
-                        sendTyped(newValue)
-                    }
-                    .foregroundStyle(remoteInk)
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 40)
-                    .background(remoteInk.opacity(0.05),
-                                in: Capsule())
-                Button("退格") { sendKey("Backspace") }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(remoteInk)
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 40)
-                    .background(remoteInk.opacity(0.05),
-                                in: Capsule())
-                    .buttonStyle(.plain)
-            }
+                },
+                onBackspace: { sendKey("Backspace") },
+                onSubmit: { sendKey("Enter") })
+                .frame(height: 1)
+                .opacity(0.01)
         }
-        .padding(10)
-        .background(remoteGlass(RoundedRectangle(
-            cornerRadius: 20, style: .continuous)))
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 4)
     }
 
     private func modifierKey(
@@ -859,11 +849,11 @@ private struct RemoteViewer: View {
         }
         .font(.footnote.weight(.semibold))
         .foregroundStyle(remoteInk)
-        .frame(maxWidth: .infinity, minHeight: 40)
-        .contentShape(RoundedRectangle(cornerRadius: 10,
+        .frame(maxWidth: .infinity, minHeight: 32)
+        .contentShape(RoundedRectangle(cornerRadius: 8,
                                        style: .continuous))
         .background(remoteInk.opacity(0.06),
-                    in: RoundedRectangle(cornerRadius: 10,
+                    in: RoundedRectangle(cornerRadius: 8,
                                          style: .continuous))
         .buttonStyle(.plain)
     }
@@ -877,12 +867,12 @@ private struct RemoteViewer: View {
         }
         .font(.footnote.weight(.semibold))
         .foregroundStyle(active ? Color.white : remoteInk)
-        .frame(maxWidth: .infinity, minHeight: 40)
-        .contentShape(RoundedRectangle(cornerRadius: 10,
+        .frame(maxWidth: .infinity, minHeight: 32)
+        .contentShape(RoundedRectangle(cornerRadius: 8,
                                        style: .continuous))
         .background(active ? remoteInk
                            : remoteInk.opacity(0.06),
-                    in: RoundedRectangle(cornerRadius: 10,
+                    in: RoundedRectangle(cornerRadius: 8,
                                          style: .continuous))
         .buttonStyle(.plain)
         .accessibilityLabel(name + (active ? " 已按下" : ""))
@@ -904,24 +894,6 @@ private struct RemoteViewer: View {
             session.combo((mods + [key]).joined(separator: "+"))
             modifiers = []
         }
-    }
-
-    private func sendTyped(_ newValue: String) {
-        if newValue.count > sentText.count,
-           newValue.hasPrefix(sentText) {
-            for character in newValue.dropFirst(sentText.count) {
-                if modifiers.isEmpty {
-                    session.key(String(character))
-                } else {
-                    sendKey(String(character).lowercased())
-                }
-            }
-        } else if newValue.count < sentText.count {
-            for _ in 0..<(sentText.count - newValue.count) {
-                sendKey("Backspace")
-            }
-        }
-        sentText = newValue
     }
 
     // MARK: - Fullscreen side chrome
@@ -1649,13 +1621,16 @@ private struct RemoteGestureView: UIViewRepresentable {
     }
 }
 
-/// Keyboard field that only reports committed text. A plain
-/// SwiftUI TextField fires onChange for Chinese IME
-/// composition (marked text), which sent the pinyin letters
-/// to the Windows machine before the character was chosen.
+/// Invisible keyboard field: committed text is reported
+/// immediately and cleared, so typing goes straight to the
+/// computer with no board to read or send from. Chinese IME
+/// composition (marked text) is held until a character is
+/// chosen. Backspace on the empty field still reaches the
+/// computer via the delegate.
 private struct RemoteKeyboardField: UIViewRepresentable {
-    @Binding var text: String
     var isFocused: Bool
+    var onText: (String) -> Void
+    var onBackspace: () -> Void
     var onSubmit: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -1663,12 +1638,11 @@ private struct RemoteKeyboardField: UIViewRepresentable {
     func makeUIView(context: Context) -> UITextField {
         let field = UITextField()
         field.delegate = context.coordinator
-        field.placeholder = "输入文字发送到电脑"
-        field.returnKeyType = .send
+        field.returnKeyType = .default
         field.autocorrectionType = .no
         field.autocapitalizationType = .none
-        field.font = .preferredFont(forTextStyle: .body)
-        field.textColor = .black
+        field.textColor = .clear
+        field.tintColor = .clear
         field.addTarget(context.coordinator,
                         action: #selector(Coordinator.changed(_:)),
                         for: .editingChanged)
@@ -1677,11 +1651,6 @@ private struct RemoteKeyboardField: UIViewRepresentable {
 
     func updateUIView(_ field: UITextField, context: Context) {
         context.coordinator.parent = self
-        if field.markedTextRange == nil, field.text != text {
-            field.text = text
-        }
-        // Only act on focus transitions, so tapping the field
-        // directly is not undone by the next update pass.
         if isFocused, !context.coordinator.wasFocused {
             field.becomeFirstResponder()
         } else if !isFocused, context.coordinator.wasFocused {
@@ -1697,8 +1666,25 @@ private struct RemoteKeyboardField: UIViewRepresentable {
         init(_ parent: RemoteKeyboardField) { self.parent = parent }
 
         @objc func changed(_ field: UITextField) {
-            guard field.markedTextRange == nil else { return }
-            parent.text = field.text ?? ""
+            guard field.markedTextRange == nil,
+                  let text = field.text, !text.isEmpty
+            else { return }
+            field.text = ""
+            parent.onText(text)
+        }
+
+        func textField(
+            _ field: UITextField,
+            shouldChangeCharactersIn range: NSRange,
+            replacementString string: String
+        ) -> Bool {
+            // Backspace with nothing composed: forward it.
+            if string.isEmpty, field.markedTextRange == nil,
+               (field.text ?? "").isEmpty {
+                parent.onBackspace()
+                return false
+            }
+            return true
         }
 
         func textFieldShouldReturn(_ field: UITextField) -> Bool {
@@ -1900,67 +1886,24 @@ struct AndroidControlSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    row("配对状态", paired == true
-                        ? "已配对" + (pairedAt > 0
-                            ? " · " + RemoteView.dateText(pairedAt) : "")
-                        : paired == false
-                            ? "尚未配对，在安卓点「请求配对」"
-                            : loadFailed ? "读取失败" : "读取中…")
-                    row("配置状态", appliedText)
-                    Button { showSettings = true } label: {
-                        HStack {
-                            Text("通知控制")
-                                .foregroundStyle(YangTheme.text)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(YangTheme.secondary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    // Deliberately inconspicuous: lock secret is
-                    // guided by popup when unlocking needs it;
-                    // this footnote is only for changing it.
-                    Button { showLockSecret = true } label: {
-                        HStack {
-                            Text("锁屏密码")
-                                .font(.caption)
-                                .foregroundStyle(YangTheme.secondary)
-                            Spacer()
-                            Text(lockConfigured == true ? "已设置"
-                                 : lockConfigured == false ? "未设置"
-                                 : "")
-                                .font(.caption)
-                                .foregroundStyle(YangTheme.secondary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .listRowBackground(
-                    Color.clear.glassCard(radius: YangLayout.radiusRow))
-                .listRowSeparator(.hidden)
+        ZStack {
+            YangBackground()
+            VStack(spacing: 14) {
+                header
+                statusCard
+                actionCard
+                Spacer(minLength: 0)
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .background(YangBackground())
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .foregroundStyle(YangTheme.text)
-            .tint(YangTheme.accent)
-            .navigationTitle("安卓控制")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
-            .refreshable { await load() }
+            .padding(.horizontal, YangLayout.margin)
+            .padding(.top, 18)
+            .padding(.bottom, 20)
+            .frame(maxWidth: 640)
+            .frame(maxWidth: .infinity)
         }
-        .presentationDetents([.medium, .large])
+        .foregroundStyle(YangTheme.text)
+        .tint(YangTheme.accent)
+        .presentationDetents([.height(398)])
+        .presentationDragIndicator(.visible)
         .sheet(isPresented: $showSettings,
                onDismiss: { Task { await load() } }) {
             AndroidSettingsSheet(toast: toast)
@@ -1980,14 +1923,125 @@ struct AndroidControlSheet: View {
         .task { await load() }
     }
 
-    private func row(_ title: String, _ value: String) -> some View {
-        HStack {
-            Text(title).foregroundStyle(YangTheme.text)
+    private var header: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "iphone.gen3")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(YangTheme.accent)
+                .frame(width: 48, height: 48)
+                .glassCard(radius: 16)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("安卓控制")
+                    .font(.title3.weight(.bold))
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(paired == true ? YangTheme.mintStrong
+                              : YangTheme.secondary.opacity(0.55))
+                        .frame(width: 7, height: 7)
+                    Text(paired == true ? "已连接" : "等待配对")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(YangTheme.secondary)
+                }
+            }
             Spacer()
+            Button("完成") { dismiss() }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(YangTheme.text)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .glassCapsule()
+                .buttonStyle(.plain)
+        }
+    }
+
+    private var statusCard: some View {
+        VStack(spacing: 0) {
+            statusRow(icon: "link", title: "配对状态",
+                      value: paired == true
+                        ? "已配对" + (pairedAt > 0
+                            ? " · " + RemoteView.dateText(pairedAt) : "")
+                        : paired == false
+                            ? "尚未配对，在安卓点「请求配对」"
+                            : loadFailed ? "读取失败" : "读取中…")
+            YangRowDivider(inset: 44)
+            statusRow(icon: "checkmark.shield", title: "配置状态",
+                      value: appliedText)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .glassCard(radius: YangLayout.radiusCard)
+    }
+
+    private var actionCard: some View {
+        VStack(spacing: 0) {
+            Button { showSettings = true } label: {
+                actionRow(icon: "bell.badge", title: "通知控制",
+                          value: nil, prominent: true)
+            }
+            .buttonStyle(.plain)
+            YangRowDivider(inset: 44)
+            Button { showLockSecret = true } label: {
+                actionRow(icon: "lock", title: "锁屏密码",
+                          value: lockConfigured == true ? "已设置"
+                              : lockConfigured == false ? "未设置" : nil,
+                          prominent: false)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .glassCard(radius: YangLayout.radiusCard)
+    }
+
+    private func statusRow(icon: String, title: String,
+                           value: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(YangTheme.accentSky)
+                .frame(width: 32, height: 32)
+                .background(YangTheme.sky.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 10,
+                                                 style: .continuous))
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+            Spacer(minLength: 12)
             Text(value)
                 .font(.caption)
                 .foregroundStyle(YangTheme.secondary)
+                .multilineTextAlignment(.trailing)
         }
+        .padding(.vertical, 11)
+    }
+
+    private func actionRow(icon: String, title: String,
+                           value: String?,
+                           prominent: Bool) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(prominent ? YangTheme.accent
+                                 : YangTheme.secondary)
+                .frame(width: 32, height: 32)
+                .background((prominent ? YangTheme.mint
+                             : YangTheme.sky).opacity(0.16),
+                            in: RoundedRectangle(cornerRadius: 10,
+                                                 style: .continuous))
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(YangTheme.text)
+            Spacer()
+            if let value {
+                Text(value)
+                    .font(.caption)
+                    .foregroundStyle(YangTheme.secondary)
+            }
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(YangTheme.secondary.opacity(0.7))
+        }
+        .padding(.vertical, 11)
+        .contentShape(Rectangle())
     }
 
     private func load() async {

@@ -191,7 +191,7 @@ final class LANManager: ObservableObject {
                             kind: txt["kind"]?.lowercased() ?? "windows",
                             deviceId: txt["device_id"])
                         self.discovered.removeAll {
-                            $0.serviceName == name
+                            $0.host == hostText && $0.port == portValue
                         }
                         self.discovered.append(device)
                     }
