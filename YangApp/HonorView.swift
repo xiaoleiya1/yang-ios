@@ -1,17 +1,36 @@
 import SwiftUI
 import UIKit
 
-/// 荣耀工作台: 知识库 (the owner's personal knowledge base —
-/// categories + full-text search + in-app add/edit/delete,
-/// stored in the cloud catalog so it grows without an app
-/// release), 门店 (inventory / operations / costs), 分析
-/// (computed locally). iOS owner token only, like drive/remote.
+/// 荣耀工作台: one fused scrolling page (2026-12-18) — no
+/// 知识库/门店/分析 tabs. Top: 经营概览 (今日销售 swipe cards,
+/// 销售排名, 本月明细, 库存, 成本) from the live store backend
+/// (GET /api/store/summary, /api/store/sales?scope=month,
+/// /api/store/costs), local store data as offline fallback.
+/// Below: the 知识库 book (chapters + full-text search +
+/// in-app add/edit/delete). Top-right: the fixed 专属上传链接
+/// (GET /api/store/upload-link) + 日报表产出
+/// (GET /api/store/daily.xlsx download + share).
+/// iOS owner token only, like drive/remote.
 struct HonorView: View {
     var onBack: () -> Void
 
     @StateObject private var toast = ToastCenter()
     @State private var unlocked: Bool?
-    @State private var tab: Tab = .catalog
+    /// Live store backend (5.1): summary + 本月销售明细 +
+    /// 成本表. Nil/empty until they answer — the overview
+    /// then computes locally from `store`, so the page is
+    /// never blank or blocked on the network.
+    @State private var summary: HonorStoreSummary?
+    @State private var monthSales: [HonorSaleItem] = []
+    @State private var monthSalesTotal = 0
+    @State private var costsData: HonorCostsData?
+    @State private var fixedUploadURL: String?
+    @State private var loadingStore = false
+    @State private var salesPage = 0
+    @State private var rankingScope = 0  // 0 今日 / 1 本月
+    @State private var showAllMonthDetail = false
+    @State private var showAllMonthItems = false
+    @State private var showAllCosts = false
     // Offline-first: the whole catalog + store live in a local
     // database file on the phone (downloaded once, then kept
     // current by version check). Browsing, category filtering
@@ -56,12 +75,6 @@ struct HonorView: View {
     /// Book reading: sections expanded to full text inline.
     @State private var expandedEntries: Set<String> = []
 
-    private enum Tab: String, CaseIterable {
-        case catalog = "知识库"
-        case store = "门店"
-        case analysis = "分析"
-    }
-
     private enum FormKind: Identifiable {
         case inventory, operation, cost
         var id: Self { self }
@@ -99,7 +112,7 @@ struct HonorView: View {
             NativePageHeader(title: "荣耀工作台", onBack: onBack) {
                 if unlocked == true {
                     HStack(spacing: 8) {
-                        headerButton("arrow.up.circle", "上传") {
+                        headerButton("link", "专属上传链接") {
                             showUpload = true
                         }
                     }
@@ -113,7 +126,10 @@ struct HonorView: View {
                 } else if unlocked == false {
                     AuthGateView(title: "荣耀工作台") {
                         unlocked = true
-                        Task { await load() }
+                        Task {
+                            await load()
+                            await loadStore()
+                        }
                     }
                 } else {
                     content
@@ -127,10 +143,21 @@ struct HonorView: View {
             guard unlocked == nil else { return }
             let ok = await YangAPI.ensureSession()
             unlocked = ok
-            if ok { await load() }
+            if ok {
+                await load()
+                await loadStore()
+            }
         }
         .sheet(isPresented: $showUpload) {
-            HonorUploadSheet(lastUpload: db?.lastUploadSummary)
+            HonorUploadSheet(
+                lastUpload: db?.lastUploadSummary,
+                initialURL: fixedUploadURL,
+                onReportProduced: {
+                    Task {
+                        await load(announce: false)
+                        await loadStore()
+                    }
+                })
                 .yangThemeScheme()
         }
         .alert("资料库有更新", isPresented: Binding(
@@ -186,61 +213,41 @@ struct HonorView: View {
         }
     }
 
-    private var content: some View {
-        VStack(spacing: 0) {
-            tabBar
-                .padding(.horizontal, YangLayout.margin)
-                .padding(.vertical, 8)
-            ScrollView {
-                VStack(alignment: .leading,
-                       spacing: YangLayout.sectionGap) {
-                    if loading && categories.isEmpty {
-                        skeleton
-                    } else if loadFailed && categories.isEmpty {
-                        emptyText("读取失败，下拉重试")
-                    } else {
-                        switch tab {
-                        case .catalog: catalogTab
-                        case .store: storeTab
-                        case .analysis: analysisTab
-                        }
-                    }
-                }
-                .yangPageColumn()
-                .padding(.top, 8)
-            }
-            .scrollIndicators(.hidden)
-            .refreshable { await load() }
-        }
+    /// Fused page: 经营概览 on top, 知识库 book below, one
+    /// scroll. Drilling into a chapter or searching collapses
+    /// the overview so reading/search results start at the
+    /// top; returning to 目录 (or clearing search) brings it
+    /// back. No tabs anywhere.
+    private var showOverview: Bool {
+        categoryID == "home" && !isSearching
     }
 
-    private var tabBar: some View {
-        HStack(spacing: 4) {
-            ForEach(Tab.allCases, id: \.self) { item in
-                Button {
-                    withAnimation(YangMotion.quick) { tab = item }
-                    YangAPI.haptic()
-                } label: {
-                    Text(item.rawValue)
-                        .font(.subheadline.weight(
-                            tab == item ? .semibold : .medium))
-                        .foregroundStyle(YangTheme.text)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background {
-                            if tab == item {
-                                Capsule(style: .continuous)
-                                    .fill(YangTheme.accent
-                                        .opacity(0.18))
-                            }
-                        }
-                        .contentShape(Capsule())
+    private var content: some View {
+        ScrollView {
+            VStack(alignment: .leading,
+                   spacing: YangLayout.sectionGap) {
+                if showOverview {
+                    overviewSection
+                    Divider()
+                        .overlay(YangTheme.divider)
                 }
-                .buttonStyle(.plain)
+                if loading && categories.isEmpty {
+                    skeleton
+                } else if loadFailed && categories.isEmpty {
+                    emptyText("读取失败，下拉重试")
+                } else {
+                    catalogSection
+                }
             }
+            .yangPageColumn()
+            .padding(.top, 8)
+            .animation(YangMotion.quick, value: showOverview)
         }
-        .padding(4)
-        .glassCapsule(interactive: false)
+        .scrollIndicators(.hidden)
+        .refreshable {
+            await load()
+            await loadStore()
+        }
     }
 
     private func headerButton(
@@ -300,7 +307,7 @@ struct HonorView: View {
     }
 
     @ViewBuilder
-    private var catalogTab: some View {
+    private var catalogSection: some View {
         HStack(spacing: 8) {
             searchField
             Button {
@@ -1001,50 +1008,610 @@ struct HonorView: View {
         .glassCapsule(interactive: false)
     }
 
-    // MARK: - 门店
+    // MARK: - 经营概览 (fused top of the page)
+
+    /// One day of sales for the swipe cards / 本月明细.
+    private struct DaySales: Identifiable {
+        var date: String
+        var amount: Double
+        var qty: Int
+        var orders: Int = 0
+        var profit: Double = 0
+        var note: String = ""
+        var id: String { date }
+    }
+
+    private var todayKey: String { honorToday() }
+    private var yesterdayKey: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(
+            from: Calendar.current.date(
+                byAdding: .day, value: -1, to: Date()) ?? Date())
+    }
+    private var monthPrefix: String { String(todayKey.prefix(7)) }
+
+    private func localDay(_ key: String) -> DaySales {
+        let rows = store.operations.filter {
+            String($0.date.prefix(10)) == key
+        }
+        return DaySales(
+            date: key,
+            amount: rows.reduce(0) { $0 + $1.salesAmount },
+            qty: rows.reduce(0) { $0 + $1.salesQty },
+            note: rows.map(\.note)
+                .filter { !$0.isEmpty }
+                .joined(separator: " · "))
+    }
+
+    /// 本月明细 grouped by day from GET /api/store/sales
+    /// items (newest first). Empty when the backend has not
+    /// answered — callers fall back to local operations.
+    private var serverMonthDays: [DaySales] {
+        var byDate: [String: DaySales] = [:]
+        var ordersByDate: [String: Set<String>] = [:]
+        for item in monthSales {
+            let key = String(item.date.prefix(10))
+            guard key.count == 10 else { continue }
+            var day = byDate[key]
+                ?? DaySales(date: key, amount: 0, qty: 0)
+            day.amount += item.amount
+            day.qty += item.qty
+            day.profit += item.profit
+            if !item.order.isEmpty {
+                ordersByDate[key, default: []].insert(item.order)
+            }
+            byDate[key] = day
+        }
+        for key in byDate.keys {
+            byDate[key]?.orders = ordersByDate[key]?.count ?? 0
+        }
+        return byDate.values.sorted { $0.date > $1.date }
+    }
+
+    /// Swipe cards: today first, then recent days. Server
+    /// 本月明细 grouped by day wins; today's card always
+    /// shows the summary `today` aggregate exactly (the
+    /// 明细 list is capped at 500 rows). Today/yesterday
+    /// are always present (zero-filled) so the card never
+    /// jumps.
+    private var dailyCards: [DaySales] {
+        var byDate: [String: DaySales] = [:]
+        if summary != nil {
+            for day in serverMonthDays { byDate[day.date] = day }
+        } else {
+            for row in store.operations {
+                let key = String(row.date.prefix(10))
+                guard key.count == 10 else { continue }
+                var day = byDate[key]
+                    ?? DaySales(date: key, amount: 0, qty: 0)
+                day.amount += row.salesAmount
+                day.qty += row.salesQty
+                if !row.note.isEmpty {
+                    day.note = [day.note, row.note]
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " · ")
+                }
+                byDate[key] = day
+            }
+        }
+        if byDate[todayKey] == nil {
+            byDate[todayKey] = summary == nil
+                ? localDay(todayKey)
+                : DaySales(date: todayKey, amount: 0, qty: 0)
+        }
+        if byDate[yesterdayKey] == nil {
+            byDate[yesterdayKey] = summary == nil
+                ? localDay(yesterdayKey)
+                : DaySales(date: yesterdayKey, amount: 0, qty: 0)
+        }
+        if let today = summary?.today {
+            byDate[todayKey] = DaySales(
+                date: todayKey, amount: today.amount,
+                qty: today.qty, orders: today.orders,
+                profit: today.profit)
+        }
+        return byDate.values
+            .sorted { $0.date > $1.date }
+            .prefix(7)
+            .map { $0 }
+    }
+
+    private var monthLocal: DaySales {
+        let rows = store.operations.filter {
+            $0.date.hasPrefix(monthPrefix)
+        }
+        return DaySales(
+            date: monthPrefix,
+            amount: rows.reduce(0) { $0 + $1.salesAmount },
+            qty: rows.reduce(0) { $0 + $1.salesQty })
+    }
+    private var monthAmount: Double {
+        summary?.monthAgg.amount ?? monthLocal.amount
+    }
+    private var monthQty: Int {
+        summary?.monthAgg.qty ?? monthLocal.qty
+    }
+    private var monthCostsLocal: Double {
+        store.costs.filter { $0.date.hasPrefix(monthPrefix) }
+            .reduce(0) { $0 + $1.amount }
+    }
+    /// 本月考核成本 (summary month_agg.cost).
+    private var monthCosts: Double {
+        summary?.monthAgg.cost ?? monthCostsLocal
+    }
+    private var monthGross: Double {
+        summary?.monthAgg.profit ?? (monthAmount - monthCosts)
+    }
+
+    private var monthDetailDays: [DaySales] {
+        if summary != nil { return serverMonthDays }
+        var byDate: [String: DaySales] = [:]
+        for row in store.operations
+        where row.date.hasPrefix(monthPrefix) {
+            let key = String(row.date.prefix(10))
+            var day = byDate[key]
+                ?? DaySales(date: key, amount: 0, qty: 0)
+            day.amount += row.salesAmount
+            day.qty += row.salesQty
+            if !row.note.isEmpty {
+                day.note = [day.note, row.note]
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " · ")
+            }
+            byDate[key] = day
+        }
+        return byDate.values.sorted { $0.date > $1.date }
+    }
+
+    private var storeIsEmpty: Bool {
+        guard store.inventory.isEmpty
+            && store.operations.isEmpty
+            && store.costs.isEmpty else { return false }
+        guard let summary else { return true }
+        return summary.salesCount == 0
+            && summary.inventory.count == 0
+            && summary.costsCount == 0
+    }
 
     @ViewBuilder
-    private var storeTab: some View {
-        if store.inventory.isEmpty && store.operations.isEmpty
-            && store.costs.isEmpty {
-            VStack(spacing: 6) {
-                Text("还没有门店数据")
-                    .font(.headline)
+    private var overviewSection: some View {
+        VStack(alignment: .leading,
+               spacing: YangLayout.sectionGap) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("经营概览")
+                    .font(.title3.weight(.bold))
                     .foregroundStyle(YangTheme.text)
-                Text("点各小节右上角 + 录入，保存在服务器")
+                Text(summary == nil
+                     ? "本地计算"
+                     : "服务器数据 · \(summary?.date ?? todayKey)")
                     .font(.footnote)
                     .foregroundStyle(YangTheme.secondary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 24)
-            .glassCard(radius: YangLayout.radiusCard)
-        }
-        storeSection("库存", add: { form = .inventory }) {
-            if store.inventory.isEmpty {
-                emptyText("暂无库存")
-            } else {
-                groupedRows(store.inventory.count) { index in
-                    let item = store.inventory[index]
-                    storeRow(
-                        title: [item.model, item.variant, item.color]
-                            .filter { !$0.isEmpty }
-                            .joined(separator: " "),
-                        detail: inventoryDetail(item),
-                        trailing: "\(item.qty) 台",
-                        delete: {
-                            pendingDelete = .inventory(index)
-                        })
+                Spacer()
+                if loadingStore {
+                    ProgressView()
+                        .tint(YangTheme.secondary)
+                        .controlSize(.small)
                 }
             }
+            if storeIsEmpty {
+                VStack(spacing: 6) {
+                    Text("还没有门店数据")
+                        .font(.headline)
+                        .foregroundStyle(YangTheme.text)
+                    Text("点右上角链接，用固定专属链接上传日报表；"
+                         + "也可以在下面各小节手动录入")
+                        .font(.footnote)
+                        .foregroundStyle(YangTheme.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 20)
+                .padding(.horizontal, YangLayout.cardHorizontal)
+                .glassCard(radius: YangLayout.radiusCard)
+            }
+            salesPager
+            rankingSection
+            monthDetailSection
+            inventorySection
+            costSection
+            if let summary {
+                Text(summary.sourcesText)
+                    .font(.footnote)
+                    .foregroundStyle(YangTheme.secondary)
+                    .lineSpacing(3)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+            }
         }
-        storeSection("经营", add: { form = .operation }) {
-            if store.operations.isEmpty {
-                emptyText("暂无经营记录")
+    }
+
+    // MARK: 今日销售左右滑卡
+
+    private func dayLabel(_ key: String) -> String {
+        if key == todayKey { return "今日销售" }
+        if key == yesterdayKey { return "昨日销售" }
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.dateFormat = "yyyy-MM-dd"
+        guard let date = parser.date(from: key) else {
+            return key
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "MM-dd EEE"
+        return formatter.string(from: date) + " 销售"
+    }
+
+    private var vsYesterdayText: String? {
+        let today = dailyCards.first { $0.date == todayKey }
+        let yesterday = dailyCards.first {
+            $0.date == yesterdayKey
+        }
+        guard let today, let yesterday, yesterday.amount > 0
+        else { return nil }
+        let pct = (today.amount - yesterday.amount)
+            / yesterday.amount * 100
+        return "较昨日 \(pct >= 0 ? "+" : "")"
+            + String(format: "%.1f%%", pct)
+    }
+
+    private var salesPager: some View {
+        let cards = dailyCards
+        return VStack(spacing: 8) {
+            TabView(selection: $salesPage) {
+                ForEach(Array(cards.enumerated()),
+                        id: \.element.id) { index, day in
+                    salesCard(day)
+                        .padding(.horizontal, 2)
+                        .tag(index)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .frame(height: 156)
+            if cards.count > 1 {
+                HStack(spacing: 6) {
+                    ForEach(cards.indices, id: \.self) { index in
+                        Capsule()
+                            .fill(index == salesPage
+                                  ? YangTheme.accent
+                                  : YangTheme.secondary
+                                      .opacity(0.35))
+                            .frame(width: index == salesPage
+                                   ? 18 : 7, height: 7)
+                    }
+                    Text("左右滑看近 \(cards.count) 天")
+                        .font(.caption)
+                        .foregroundStyle(YangTheme.secondary)
+                        .padding(.leading, 4)
+                }
+                .animation(YangMotion.spring, value: salesPage)
+            }
+        }
+        .onChange(of: cards.count) { count in
+            if salesPage >= count { salesPage = 0 }
+        }
+    }
+
+    private func salesCard(_ day: DaySales) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(dayLabel(day.date))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(YangTheme.secondary)
+                Text(day.date)
+                    .font(.caption)
+                    .foregroundStyle(YangTheme.secondary)
+                    .monospacedDigit()
+                Spacer()
+                if day.date == todayKey,
+                   let vs = vsYesterdayText {
+                    Text(vs)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(YangTheme.accent)
+                }
+            }
+            Text(money(day.amount))
+                .font(.system(size: 38, weight: .bold,
+                              design: .rounded))
+                .foregroundStyle(YangTheme.text)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+            HStack(spacing: 14) {
+                Text("\(day.qty) 台")
+                if day.orders > 0 {
+                    Text("\(day.orders) 单")
+                }
+                if summary != nil {
+                    Text("毛利 \(money(day.profit))")
+                } else if day.qty > 0 {
+                    Text("均价 \(money(day.amount / Double(day.qty)))")
+                }
+                if !day.note.isEmpty {
+                    Text(day.note).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .font(.footnote)
+            .foregroundStyle(YangTheme.secondary)
+        }
+        .padding(YangLayout.cardHorizontal)
+        .frame(maxWidth: .infinity, maxHeight: .infinity,
+               alignment: .leading)
+        .glassCard(radius: YangLayout.radiusCard)
+    }
+
+    // MARK: 销售排名
+
+    @ViewBuilder
+    private var rankingSection: some View {
+        if let summary {
+            // 销售员排名: ranking_today / ranking_month.
+            let ranking = rankingScope == 0
+                ? summary.rankingToday : summary.rankingMonth
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    YangSectionTitle("销售排名")
+                    Spacer()
+                    ForEach(0..<2, id: \.self) { scope in
+                        Button(scope == 0 ? "今日" : "本月") {
+                            rankingScope = scope
+                            YangAPI.haptic()
+                        }
+                        .font(.footnote.weight(
+                            rankingScope == scope
+                                ? .semibold : .medium))
+                        .foregroundStyle(YangTheme.text)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .glassCapsule(
+                            tint: rankingScope == scope
+                                ? YangTheme.accent.opacity(0.20)
+                                : nil)
+                        .buttonStyle(.plain)
+                    }
+                }
+                if ranking.isEmpty {
+                    emptyText(rankingScope == 0
+                              ? "今日还没有销售"
+                              : "本月还没有销售")
+                        .glassCard(radius: YangLayout.radiusCard)
+                } else {
+                    groupedRows(ranking.count) { index in
+                        let row = ranking[index]
+                        rankRow(
+                            index: row.rank - 1,
+                            name: row.salesperson,
+                            detail: [
+                                "手机 \(row.phoneQty) 台",
+                                "共 \(row.qty) 台",
+                                "\(row.orders) 单",
+                                String(format: "占比 %.1f%%",
+                                       row.share * 100),
+                                "毛利 \(money(row.profit))",
+                            ].joined(separator: " · "),
+                            trailing: money(row.amount))
+                    }
+                }
+            }
+        } else if !store.inventory.isEmpty {
+            // No server data yet: rank what local data can
+            // prove — inventory retail value — and label it so.
+            let ranked = store.inventory.sorted {
+                Double($0.qty) * $0.price
+                    > Double($1.qty) * $1.price
+            }
+            section("库存货值排名") {
+                groupedRows(min(ranked.count, 5)) { index in
+                    let item = ranked[index]
+                    rankRow(
+                        index: index,
+                        name: [item.model, item.variant,
+                               item.color]
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " "),
+                        detail: "\(item.qty) 台"
+                            + (item.price > 0
+                               ? " · 售价 \(money(item.price))"
+                               : ""),
+                        trailing: money(
+                            Double(item.qty) * item.price))
+                }
+                Text("销售员排名等日报表分析后自动生成")
+                    .font(.caption)
+                    .foregroundStyle(YangTheme.secondary)
+            }
+        } else {
+            section("销售排名") {
+                emptyText("上传销售报表后自动生成销售员排名")
+                    .glassCard(radius: YangLayout.radiusCard)
+            }
+        }
+    }
+
+    private func rankRow(index: Int, name: String,
+                         detail: String,
+                         trailing: String) -> some View {
+        HStack(spacing: 10) {
+            Text("\(index + 1)")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(index < 3
+                                 ? YangTheme.accent
+                                 : YangTheme.secondary)
+                .monospacedDigit()
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(YangTheme.text)
+                    .lineLimit(1)
+                if !detail.isEmpty {
+                    Text(detail)
+                        .font(.footnote)
+                        .foregroundStyle(YangTheme.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            if !trailing.isEmpty {
+                Text(trailing)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(YangTheme.text)
+                    .monospacedDigit()
+            }
+        }
+        .padding(.vertical, YangLayout.rowVertical)
+    }
+
+    // MARK: 本月明细
+
+    private var monthDetailSection: some View {
+        let days = monthDetailDays
+        let visible = showAllMonthDetail
+            ? days : Array(days.prefix(7))
+        let items = showAllMonthItems
+            ? monthSales : Array(monthSales.prefix(15))
+        return storeSection(
+            "本月明细 · \(summary?.month ?? monthPrefix)",
+            add: summary == nil
+                ? { form = .operation } as (() -> Void)? : nil) {
+            metricCard([
+                ("本月销售额", money(monthAmount)),
+                ("本月销售台数", "\(monthQty) 台"),
+                ("本月订单数",
+                 summary.map { "\($0.monthAgg.orders) 单" }
+                     ?? "—"),
+                ("本月考核成本", money(monthCosts)),
+                ("本月毛利", money(monthGross)
+                    + (summary.map {
+                        String(format: "（%.1f%%）",
+                               $0.monthAgg.marginRate * 100)
+                      } ?? "")),
+            ])
+            if days.isEmpty {
+                emptyText("本月还没有销售记录")
             } else {
+                groupedRows(visible.count) { index in
+                    let day = visible[index]
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(dayLabel(day.date)
+                                .replacingOccurrences(
+                                    of: "销售", with: ""))
+                                .font(.subheadline
+                                    .weight(.medium))
+                                .foregroundStyle(YangTheme.text)
+                            Text([day.orders > 0
+                                  ? "\(day.orders) 单" : "",
+                                  summary != nil
+                                  ? "毛利 \(money(day.profit))"
+                                  : day.note]
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " · "))
+                                .font(.footnote)
+                                .foregroundStyle(
+                                    YangTheme.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        Text("\(day.qty) 台")
+                            .font(.footnote)
+                            .foregroundStyle(YangTheme.secondary)
+                            .monospacedDigit()
+                        Text(money(day.amount))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(YangTheme.text)
+                            .monospacedDigit()
+                    }
+                    .padding(.vertical, YangLayout.rowVertical)
+                }
+                if days.count > 7 {
+                    Button(showAllMonthDetail
+                           ? "收起"
+                           : "展开全部 \(days.count) 天") {
+                        withAnimation(YangMotion.quick) {
+                            showAllMonthDetail.toggle()
+                        }
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(YangTheme.accent)
+                    .frame(maxWidth: .infinity)
+                    .buttonStyle(.plain)
+                }
+            }
+            if summary != nil, !monthSales.isEmpty {
+                // 销售明细行: GET /api/store/sales?scope=month
+                // (newest first, capped at 500 rows).
+                Text("销售明细 · 共 \(monthSalesTotal) 条"
+                     + (monthSalesTotal > monthSales.count
+                        ? "（显示最近 \(monthSales.count) 条）"
+                        : ""))
+                    .font(.footnote)
+                    .foregroundStyle(YangTheme.secondary)
+                groupedRows(items.count) { index in
+                    let item = items[index]
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text([item.product, item.spec]
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " "))
+                                .font(.subheadline
+                                    .weight(.medium))
+                                .foregroundStyle(YangTheme.text)
+                                .lineLimit(1)
+                            Text([String(item.date.suffix(5)),
+                                  item.time, item.salesperson,
+                                  item.subCategory,
+                                  item.qty != 1
+                                  ? "×\(item.qty)" : "",
+                                  item.status == "退款"
+                                  ? "退款" : ""]
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " · "))
+                                .font(.footnote)
+                                .foregroundStyle(
+                                    YangTheme.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(money(item.amount))
+                                .font(.subheadline
+                                    .weight(.semibold))
+                                .foregroundStyle(YangTheme.text)
+                                .monospacedDigit()
+                            Text("毛利 \(money(item.profit))")
+                                .font(.caption)
+                                .foregroundStyle(
+                                    YangTheme.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                    .padding(.vertical, YangLayout.rowVertical)
+                }
+                if monthSales.count > 15 {
+                    Button(showAllMonthItems
+                           ? "收起明细"
+                           : "展开全部 \(monthSales.count) 条明细") {
+                        withAnimation(YangMotion.quick) {
+                            showAllMonthItems.toggle()
+                        }
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(YangTheme.accent)
+                    .frame(maxWidth: .infinity)
+                    .buttonStyle(.plain)
+                }
+            }
+            if summary == nil, !store.operations.isEmpty {
+                // Local fallback records stay editable here.
                 groupedRows(store.operations.count) { index in
                     let item = store.operations[index]
                     storeRow(
-                        title: item.date.isEmpty ? "经营" : item.date,
+                        title: item.date.isEmpty
+                            ? "经营" : item.date,
                         detail: ["\(item.salesQty) 台", item.note]
                             .filter { !$0.isEmpty }
                             .joined(separator: " · "),
@@ -1055,19 +1622,186 @@ struct HonorView: View {
                 }
             }
         }
-        storeSection("成本", add: { form = .cost }) {
-            if store.costs.isEmpty {
-                emptyText("暂无成本记录")
+    }
+
+    // MARK: 库存
+
+    private var inventorySection: some View {
+        storeSection(
+            "库存",
+            add: summary == nil
+                ? { form = .inventory } as (() -> Void)? : nil) {
+            if let inventory = summary?.inventory {
+                metricCard([
+                    ("库存台数", "\(inventory.count) 台"),
+                    ("库存成本总值", money(inventory.costTotal)),
+                    ("最久库龄", "\(inventory.oldestDays) 天"),
+                    ("分类数",
+                     "\(inventory.byCategory.count) 类"),
+                ])
+                if inventory.count == 0 {
+                    emptyText("暂无库存，上传库存明细表后自动生成")
+                } else {
+                    if !inventory.byCategory.isEmpty {
+                        Text("按分类")
+                            .font(.footnote)
+                            .foregroundStyle(YangTheme.secondary)
+                        groupedRows(
+                            inventory.byCategory.count) { index in
+                            let row = inventory.byCategory[index]
+                            sliceRow(name: row.name,
+                                     detail: "\(row.count) 台",
+                                     trailing: money(row.cost))
+                        }
+                    }
+                    if !inventory.ageBuckets.isEmpty {
+                        Text("按库龄")
+                            .font(.footnote)
+                            .foregroundStyle(YangTheme.secondary)
+                        groupedRows(
+                            inventory.ageBuckets.count) { index in
+                            let row = inventory.ageBuckets[index]
+                            sliceRow(name: row.name,
+                                     detail: "\(row.count) 台",
+                                     trailing: money(row.cost))
+                        }
+                    }
+                    if !inventory.topProducts.isEmpty {
+                        Text("库存最多机型")
+                            .font(.footnote)
+                            .foregroundStyle(YangTheme.secondary)
+                        groupedRows(min(
+                            inventory.topProducts.count, 10)) {
+                            index in
+                            let row = inventory.topProducts[index]
+                            sliceRow(
+                                name: row.product,
+                                detail: "\(row.count) 台 · 最久 "
+                                    + "\(row.maxAgeDays) 天",
+                                trailing: money(row.cost))
+                        }
+                    }
+                }
             } else {
-                groupedRows(store.costs.count) { index in
-                    let item = store.costs[index]
-                    storeRow(
-                        title: item.item,
-                        detail: [item.date, item.note]
-                            .filter { !$0.isEmpty }
-                            .joined(separator: " · "),
-                        trailing: money(item.amount),
-                        delete: { pendingDelete = .cost(index) })
+                metricCard([
+                    ("库存总台数", "\(totalQty) 台"),
+                    ("库存成本总值", money(inventoryCost)),
+                    ("库存零售总值", money(inventoryRetail)),
+                    ("低库存（≤2台）", "\(lowStock.count) 项"),
+                ])
+                if store.inventory.isEmpty {
+                    emptyText("暂无库存")
+                } else {
+                    groupedRows(store.inventory.count) { index in
+                        let item = store.inventory[index]
+                        storeRow(
+                            title: [item.model, item.variant,
+                                    item.color]
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " "),
+                            detail: inventoryDetail(item),
+                            trailing: "\(item.qty) 台",
+                            delete: {
+                                pendingDelete = .inventory(index)
+                            })
+                    }
+                }
+            }
+        }
+    }
+
+    private func sliceRow(name: String, detail: String,
+                          trailing: String) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(YangTheme.text)
+                    .lineLimit(1)
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundStyle(YangTheme.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Text(trailing)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(YangTheme.text)
+                .monospacedDigit()
+        }
+        .padding(.vertical, YangLayout.rowVertical)
+    }
+
+    // MARK: 成本
+
+    private var costSection: some View {
+        storeSection(
+            "成本",
+            add: summary == nil
+                ? { form = .cost } as (() -> Void)? : nil) {
+            if let costs = costsData {
+                // GET /api/store/costs: 成本表 + 本月销售成本.
+                metricCard([
+                    ("本月销售额", money(costs.salesMonthAmount)),
+                    ("本月考核成本", money(costs.salesMonthCost)),
+                    ("本月毛利", money(costs.salesMonthProfit)
+                        + String(format: "（%.1f%%）",
+                                 costs.marginRate * 100)),
+                    ("库存成本总值",
+                     money(costs.inventoryCostTotal)),
+                    ("成本表条数", "\(costs.items.count) 条"),
+                ])
+                if costs.items.isEmpty {
+                    emptyText("成本表为空，上传成本表后自动生成")
+                } else {
+                    let visible = showAllCosts
+                        ? costs.items
+                        : Array(costs.items.prefix(20))
+                    groupedRows(visible.count) { index in
+                        let item = visible[index]
+                        sliceRow(
+                            name: item.product,
+                            detail: item.spec,
+                            trailing: money(item.cost))
+                    }
+                    if costs.items.count > 20 {
+                        Button(showAllCosts
+                               ? "收起"
+                               : "展开全部 \(costs.items.count) 条") {
+                            withAnimation(YangMotion.quick) {
+                                showAllCosts.toggle()
+                            }
+                        }
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(YangTheme.accent)
+                        .frame(maxWidth: .infinity)
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else {
+                metricCard([
+                    ("本月成本", money(monthCosts)),
+                    ("成本合计", money(totalCosts)),
+                    ("累计销售额", money(totalSales)),
+                    ("累计销售台数", "\(totalSalesQty) 台"),
+                    ("毛利估算（销售额－成本）",
+                     money(totalSales - totalCosts)),
+                ])
+                if store.costs.isEmpty {
+                    emptyText("暂无成本记录")
+                } else {
+                    groupedRows(store.costs.count) { index in
+                        let item = store.costs[index]
+                        storeRow(
+                            title: item.item,
+                            detail: [item.date, item.note]
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " · "),
+                            trailing: money(item.amount),
+                            delete: {
+                                pendingDelete = .cost(index)
+                            })
+                    }
                 }
             }
         }
@@ -1084,22 +1818,25 @@ struct HonorView: View {
     }
 
     private func storeSection<Content: View>(
-        _ title: String, add: @escaping () -> Void,
+        _ title: String, add: (() -> Void)?,
         @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 YangSectionTitle(title)
                 Spacer()
-                Button(action: add) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(YangTheme.text)
-                        .frame(width: 30, height: 30)
-                        .glassCapsule()
+                if let add {
+                    Button(action: add) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13,
+                                          weight: .semibold))
+                            .foregroundStyle(YangTheme.text)
+                            .frame(width: 30, height: 30)
+                            .glassCapsule()
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("新增\(title)")
+                    .disabled(saving)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("新增\(title)")
-                .disabled(saving)
             }
             content()
         }
@@ -1154,7 +1891,7 @@ struct HonorView: View {
         .padding(.vertical, YangLayout.rowVertical)
     }
 
-    // MARK: - 分析
+    // MARK: - 概览合计 (local fallback totals)
 
     private var totalQty: Int {
         store.inventory.reduce(0) { $0 + $1.qty }
@@ -1176,53 +1913,6 @@ struct HonorView: View {
     }
     private var totalCosts: Double {
         store.costs.reduce(0) { $0 + $1.amount }
-    }
-
-    @ViewBuilder
-    private var analysisTab: some View {
-        if store.inventory.isEmpty && store.operations.isEmpty
-            && store.costs.isEmpty {
-            emptyText("先在「门店」录入数据，这里自动计算")
-        } else {
-            section("库存") {
-                metricCard([
-                    ("库存总台数", "\(totalQty) 台"),
-                    ("库存成本总值", money(inventoryCost)),
-                    ("库存零售总值", money(inventoryRetail)),
-                    ("低库存（≤2台）", "\(lowStock.count) 项"),
-                ])
-            }
-            if !lowStock.isEmpty {
-                section("低库存提醒") {
-                    groupedRows(lowStock.count) { index in
-                        let item = lowStock[index]
-                        HStack {
-                            Text([item.model, item.variant,
-                                  item.color]
-                                .filter { !$0.isEmpty }
-                                .joined(separator: " "))
-                                .font(.subheadline)
-                                .foregroundStyle(YangTheme.text)
-                                .lineLimit(1)
-                            Spacer(minLength: 8)
-                            Text("\(item.qty) 台")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(YangTheme.accent)
-                        }
-                        .padding(.vertical, YangLayout.rowVertical)
-                    }
-                }
-            }
-            section("经营") {
-                metricCard([
-                    ("总销售额", money(totalSales)),
-                    ("总销售台数", "\(totalSalesQty) 台"),
-                    ("成本合计", money(totalCosts)),
-                    ("毛利估算（销售额－成本）",
-                     money(totalSales - totalCosts)),
-                ])
-            }
-        }
     }
 
     private func metricCard(_ rows: [(String, String)]) -> some View {
@@ -1468,6 +2158,66 @@ struct HonorView: View {
         }
     }
 
+    /// Live store backend + fresh local-store snapshot.
+    /// Each endpoint is tolerant on its own: a failure
+    /// keeps the last good data (or nil = local
+    /// computation) and never blocks the page.
+    ///   GET /api/store/summary?date=
+    ///   GET /api/store/sales?scope=month&date=&limit=500
+    ///   GET /api/store/costs?date=
+    ///   GET /api/store/upload-link
+    private func loadStore() async {
+        guard !loadingStore else { return }
+        loadingStore = true
+        defer { loadingStore = false }
+        if !saving,
+           let fresh = try? await YangAPI.decode(
+               HonorStoreData.self, "/api/honor/store",
+               authorized: true) {
+            store = fresh
+            if var current = db {
+                current.store = fresh
+                current.save()
+                db = current
+            }
+        }
+        let date = todayKey
+        do {
+            let object = try await YangAPI.json(
+                "/api/store/summary?date=\(date)",
+                authorized: true)
+            let parsed = HonorStoreSummary.parse(object)
+            summary = parsed
+            YangAPI.diag("honor_store_summary_loaded",
+                         "today=\(parsed.today.amount) "
+                         + "month=\(parsed.monthAgg.amount) "
+                         + "inv=\(parsed.inventory.count)")
+        } catch {
+            YangAPI.diag("honor_store_summary_failed",
+                         YangAPI.friendly(error))
+        }
+        if let object = try? await YangAPI.json(
+            "/api/store/sales?scope=month&date=\(date)"
+                + "&limit=500",
+            authorized: true) {
+            let parsed = HonorSaleItem.parseList(object)
+            monthSales = parsed.items
+            monthSalesTotal = parsed.total
+            YangAPI.diag("honor_store_sales_loaded",
+                         "total=\(parsed.total)")
+        }
+        if let object = try? await YangAPI.json(
+            "/api/store/costs?date=\(date)",
+            authorized: true) {
+            costsData = HonorCostsData.parse(object)
+            YangAPI.diag("honor_store_costs_loaded",
+                         "items=\(costsData?.items.count ?? 0)")
+        }
+        if let url = try? await HonorFixedUpload.fetch() {
+            fixedUploadURL = url
+        }
+    }
+
     private func loadMore() {
         guard entries.count < totalEntries else { return }
         visibleCount += 50
@@ -1578,6 +2328,7 @@ struct HonorView: View {
                 toast.show("已保存")
                 YangAPI.haptic()
                 YangAPI.diag("honor_store_saved")
+                await loadStore()
             } catch {
                 toast.show("保存失败：" + YangAPI.friendly(error)
                            + "，正在重新读取")
@@ -2168,127 +2919,545 @@ enum HonorBackgroundSync {
 }
 
 
-/// Upload: generate a short-lived web upload link (drag /
-/// pick / paste-a-URL on any computer), copy or share it.
-/// Uploaded spreadsheets/documents are analyzed server-side
-/// and flow back through the normal sync.
+/// Live store backend models (5.1), parsed by hand from
+/// JSON so missing fields degrade to zeros instead of
+/// failing the whole page. Real contracts:
+///   GET /api/store/summary?date=
+///     {ok, date, month, updated_at,
+///      sources: {sales: {count, range},
+///                inventory: {count, snapshot_at},
+///                costs: {count}},
+///      today / month_agg: AGG {orders, lines, qty,
+///        amount, cost, profit, margin_rate,
+///        refunds: {lines, amount}, by_category, ...},
+///      ranking_today / ranking_month:
+///        [{rank, salesperson, orders, lines, qty,
+///          phone_qty, amount, cost, profit,
+///          margin_rate, share}],
+///      inventory: {count, cost_total,
+///        by_category: [{name, count, cost}],
+///        age_buckets: [{name, count, cost}],
+///        top_products: [{product, count, cost,
+///                        max_age_days}],
+///        oldest_days}}
+///   GET /api/store/sales?scope=month
+///     {ok, scope, from, to, total, summary: AGG,
+///      items: [{date, time, product, spec, qty, amount,
+///               cost, profit, category, sub_category,
+///               type, salesperson, status, pay_method}]}
+///   GET /api/store/costs
+///     {ok, items: [{product, spec, cost}],
+///      sales_month: {amount, cost, profit, margin_rate},
+///      inventory_cost_total}
+struct HonorAgg {
+    var orders = 0
+    var lines = 0
+    var qty = 0
+    var amount: Double = 0
+    var cost: Double = 0
+    var profit: Double = 0
+    var marginRate: Double = 0
+
+    static func parse(_ object: [String: Any]) -> HonorAgg {
+        HonorAgg(
+            orders: HonorJSON.int(object, "orders"),
+            lines: HonorJSON.int(object, "lines"),
+            qty: HonorJSON.int(object, "qty"),
+            amount: HonorJSON.num(object, "amount"),
+            cost: HonorJSON.num(object, "cost"),
+            profit: HonorJSON.num(object, "profit"),
+            marginRate: HonorJSON.num(object, "margin_rate"))
+    }
+}
+
+struct HonorRank {
+    var rank: Int
+    var salesperson: String
+    var orders: Int
+    var qty: Int
+    var phoneQty: Int
+    var amount: Double
+    var profit: Double
+    var share: Double  // fraction 0...1
+
+    static func parseList(_ rows: [[String: Any]])
+        -> [HonorRank] {
+        rows.enumerated().map { index, row in
+            HonorRank(
+                rank: max(1, HonorJSON.int(row, "rank",
+                                           fallback: index + 1)),
+                salesperson: {
+                    let name = HonorJSON.str(row, "salesperson")
+                    return name.isEmpty ? "未知" : name
+                }(),
+                orders: HonorJSON.int(row, "orders"),
+                qty: HonorJSON.int(row, "qty"),
+                phoneQty: HonorJSON.int(row, "phone_qty"),
+                amount: HonorJSON.num(row, "amount"),
+                profit: HonorJSON.num(row, "profit"),
+                share: HonorJSON.num(row, "share"))
+        }
+    }
+}
+
+struct HonorInventorySummary {
+    struct Slice {
+        var name: String
+        var count: Int
+        var cost: Double
+    }
+    struct TopProduct {
+        var product: String
+        var count: Int
+        var cost: Double
+        var maxAgeDays: Int
+    }
+    var count = 0
+    var costTotal: Double = 0
+    var byCategory: [Slice] = []
+    var ageBuckets: [Slice] = []
+    var topProducts: [TopProduct] = []
+    var oldestDays = 0
+
+    static func parse(_ object: [String: Any])
+        -> HonorInventorySummary {
+        func slices(_ key: String) -> [Slice] {
+            HonorJSON.arr(object, key).map { row in
+                Slice(name: HonorJSON.str(row, "name"),
+                      count: HonorJSON.int(row, "count"),
+                      cost: HonorJSON.num(row, "cost"))
+            }
+        }
+        return HonorInventorySummary(
+            count: HonorJSON.int(object, "count"),
+            costTotal: HonorJSON.num(object, "cost_total"),
+            byCategory: slices("by_category"),
+            ageBuckets: slices("age_buckets"),
+            topProducts: HonorJSON.arr(
+                object, "top_products").map { row in
+                TopProduct(
+                    product: HonorJSON.str(row, "product"),
+                    count: HonorJSON.int(row, "count"),
+                    cost: HonorJSON.num(row, "cost"),
+                    maxAgeDays: HonorJSON.int(
+                        row, "max_age_days"))
+            },
+            oldestDays: HonorJSON.int(object, "oldest_days"))
+    }
+}
+
+struct HonorStoreSummary {
+    var date = ""
+    var month = ""
+    var today = HonorAgg()
+    var monthAgg = HonorAgg()
+    var rankingToday: [HonorRank] = []
+    var rankingMonth: [HonorRank] = []
+    var inventory = HonorInventorySummary()
+    var salesCount = 0
+    var salesRange: [String] = []
+    var costsCount = 0
+
+    var sourcesText: String {
+        var parts = ["销售数据 \(salesCount) 条"]
+        if salesRange.count == 2 {
+            parts[0] += "（\(salesRange[0]) ~ \(salesRange[1])）"
+        }
+        parts.append("库存 \(inventory.count) 台")
+        parts.append("成本表 \(costsCount) 条")
+        return parts.joined(separator: " · ")
+    }
+
+    static func parse(_ object: [String: Any])
+        -> HonorStoreSummary {
+        let sources = HonorJSON.dict(object, "sources")
+        let sales = HonorJSON.dict(sources, "sales")
+        let costs = HonorJSON.dict(sources, "costs")
+        return HonorStoreSummary(
+            date: HonorJSON.str(object, "date"),
+            month: HonorJSON.str(object, "month"),
+            today: HonorAgg.parse(
+                HonorJSON.dict(object, "today")),
+            monthAgg: HonorAgg.parse(
+                HonorJSON.dict(object, "month_agg")),
+            rankingToday: HonorRank.parseList(
+                HonorJSON.arr(object, "ranking_today")),
+            rankingMonth: HonorRank.parseList(
+                HonorJSON.arr(object, "ranking_month")),
+            inventory: HonorInventorySummary.parse(
+                HonorJSON.dict(object, "inventory")),
+            salesCount: HonorJSON.int(sales, "count"),
+            salesRange: (sales["range"] as? [Any] ?? [])
+                .compactMap { $0 as? String },
+            costsCount: HonorJSON.int(costs, "count"))
+    }
+}
+
+struct HonorSaleItem: Identifiable {
+    var id: String
+    var date: String
+    var time: String
+    var order: String
+    var product: String
+    var spec: String
+    var qty: Int
+    var amount: Double
+    var profit: Double
+    var subCategory: String
+    var salesperson: String
+    var status: String
+
+    static func parseList(_ object: [String: Any])
+        -> (total: Int, items: [HonorSaleItem]) {
+        let items = HonorJSON.arr(object, "items")
+            .enumerated().map { index, row in
+                HonorSaleItem(
+                    id: {
+                        let raw = HonorJSON.str(row, "id")
+                        return raw.isEmpty
+                            ? "row-\(index)" : raw
+                    }(),
+                    date: HonorJSON.str(row, "date"),
+                    time: HonorJSON.str(row, "time"),
+                    order: HonorJSON.str(row, "order"),
+                    product: HonorJSON.str(row, "product"),
+                    spec: HonorJSON.str(row, "spec"),
+                    qty: HonorJSON.int(row, "qty"),
+                    amount: HonorJSON.num(row, "amount"),
+                    profit: HonorJSON.num(row, "profit"),
+                    subCategory: HonorJSON.str(
+                        row, "sub_category"),
+                    salesperson: HonorJSON.str(
+                        row, "salesperson"),
+                    status: HonorJSON.str(row, "status"))
+            }
+        return (HonorJSON.int(object, "total",
+                              fallback: items.count), items)
+    }
+}
+
+struct HonorCostsData {
+    struct Item {
+        var product: String
+        var spec: String
+        var cost: Double
+    }
+    var items: [Item] = []
+    var salesMonthAmount: Double = 0
+    var salesMonthCost: Double = 0
+    var salesMonthProfit: Double = 0
+    var marginRate: Double = 0
+    var inventoryCostTotal: Double = 0
+
+    static func parse(_ object: [String: Any])
+        -> HonorCostsData {
+        let month = HonorJSON.dict(object, "sales_month")
+        return HonorCostsData(
+            items: HonorJSON.arr(object, "items").map { row in
+                Item(product: HonorJSON.str(row, "product"),
+                     spec: HonorJSON.str(row, "spec"),
+                     cost: HonorJSON.num(row, "cost"))
+            },
+            salesMonthAmount: HonorJSON.num(month, "amount"),
+            salesMonthCost: HonorJSON.num(month, "cost"),
+            salesMonthProfit: HonorJSON.num(month, "profit"),
+            marginRate: HonorJSON.num(month, "margin_rate"),
+            inventoryCostTotal: HonorJSON.num(
+                object, "inventory_cost_total"))
+    }
+}
+
+/// Tolerant JSON field reads for the store backend.
+enum HonorJSON {
+    static func dict(_ object: [String: Any], _ key: String)
+        -> [String: Any] {
+        object[key] as? [String: Any] ?? [:]
+    }
+    static func arr(_ object: [String: Any], _ key: String)
+        -> [[String: Any]] {
+        object[key] as? [[String: Any]] ?? []
+    }
+    static func str(_ object: [String: Any], _ key: String)
+        -> String {
+        if let value = object[key] as? String { return value }
+        if let value = object[key] as? NSNumber {
+            return value.stringValue
+        }
+        return ""
+    }
+    static func num(_ object: [String: Any], _ key: String)
+        -> Double {
+        if let value = object[key] as? NSNumber {
+            return value.doubleValue
+        }
+        if let value = object[key] as? String {
+            return Double(value.replacingOccurrences(
+                of: ",", with: "")) ?? 0
+        }
+        return 0
+    }
+    static func int(_ object: [String: Any], _ key: String,
+                    fallback: Int = 0) -> Int {
+        object[key] == nil
+            ? fallback : Int(num(object, key).rounded())
+    }
+}
+
+/// The fixed 专属上传链接: one permanent link for the owner,
+/// read (never generated) from GET /api/store/upload-link
+/// and cached on-device so it displays instantly/offline.
+/// No temporary-link generation anywhere in the app.
+enum HonorFixedUpload {
+    private static let key = "honor-fixed-upload-url"
+
+    static var cached: String? {
+        let value = UserDefaults.standard.string(forKey: key)
+        return (value?.isEmpty == false) ? value : nil
+    }
+
+    static func cache(_ url: String) {
+        guard url.hasPrefix("http") else { return }
+        UserDefaults.standard.set(url, forKey: key)
+    }
+
+    /// Real contract: GET /api/store/upload-link
+    /// -> {url, fixed}. Extra aliases tolerated.
+    static func fetch() async throws -> String? {
+        let object = try await YangAPI.json(
+            "/api/store/upload-link", authorized: true)
+        for field in ["url", "upload_url",
+                      "fixed_upload_url", "link"] {
+            if let value = object[field] as? String,
+               value.hasPrefix("http") {
+                cache(value)
+                return value
+            }
+        }
+        return nil
+    }
+}
+
+/// 专属上传链接: the owner's one fixed link (display /
+/// copy / share — never generated, never expiring here),
+/// plus 日报表产出 (GET /api/store/daily.xlsx download,
+/// then share the file). Uploaded spreadsheets are
+/// analyzed server-side and flow back through the store
+/// summary; producing a daily report refreshes it.
 private struct HonorUploadSheet: View {
     var lastUpload: String?
+    var initialURL: String?
+    var onReportProduced: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var link: HonorUploadLink?
-    @State private var generating = false
-    @State private var failed = false
+    @State private var link: String?
+    @State private var loadingLink = false
+    @State private var linkFailed = false
     @State private var copied = false
+    @State private var producing = false
+    @State private var reportResult: String?
+    @State private var reportFileURL: URL?
+    @State private var reportFailed: String?
 
     var body: some View {
         ZStack {
             YangBackground()
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Text("上传资料")
-                        .font(.headline)
-                        .foregroundStyle(YangTheme.text)
-                    Spacer()
-                    Button("完成") { dismiss() }
-                        .font(.subheadline.weight(.medium))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack {
+                        Text("专属上传链接")
+                            .font(.headline)
+                            .foregroundStyle(YangTheme.text)
+                        Spacer()
+                        Button("完成") { dismiss() }
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(YangTheme.secondary)
+                            .buttonStyle(.plain)
+                    }
+                    Text("这是你的固定链接，不用每次生成。在电脑浏览器打开它，拖拽上传、点击选择、或粘贴下载链接抓取；表格自动分析入库（库存/经营/成本），文档自动入知识库。")
+                        .font(.subheadline)
                         .foregroundStyle(YangTheme.secondary)
-                        .buttonStyle(.plain)
-                }
-                Text("生成上传链接，在电脑浏览器打开：拖拽上传、点击选择、或粘贴下载链接抓取。表格自动分析入库（库存/经营/成本），文档自动入知识库，分析结果同步回这里。")
-                    .font(.subheadline)
-                    .foregroundStyle(YangTheme.secondary)
-                    .lineSpacing(3)
-                if let link {
-                    Text(link.url)
-                        .font(.footnote)
-                        .foregroundStyle(YangTheme.text)
-                        .textSelection(.enabled)
+                        .lineSpacing(3)
+                    linkBlock
+                    Divider().overlay(YangTheme.divider)
+                    reportBlock
+                    if let lastUpload, !lastUpload.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            YangSectionTitle("最近上传分析")
+                            Text(lastUpload)
+                                .font(.subheadline)
+                                .foregroundStyle(YangTheme.text)
+                                .lineSpacing(3)
+                        }
                         .padding(14)
                         .frame(maxWidth: .infinity,
                                alignment: .leading)
                         .glassCard(radius: YangLayout.radiusRow)
-                    Text("链接 \(link.expiresHours) 小时内有效，最多上传 50 次。")
-                        .font(.footnote)
-                        .foregroundStyle(YangTheme.secondary)
-                    HStack(spacing: 10) {
-                        Button(copied ? "已复制" : "复制链接") {
-                            UIPasteboard.general.string = link.url
-                            copied = true
-                            YangAPI.haptic()
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .yangGlassButton(prominent: true)
-                        ShareLink(item: link.url) {
-                            Text("分享")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .yangGlassButton()
-                    }
-                } else {
-                    Button(generating ? "生成中…" : "生成上传链接") {
-                        generate()
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .yangGlassButton(prominent: true)
-                    .disabled(generating)
-                    if failed {
-                        Text("生成失败，检查网络后重试")
-                            .font(.footnote)
-                            .foregroundStyle(YangTheme.accent)
                     }
                 }
-                if let lastUpload, !lastUpload.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        YangSectionTitle("最近上传分析")
-                        Text(lastUpload)
-                            .font(.subheadline)
-                            .foregroundStyle(YangTheme.text)
-                            .lineSpacing(3)
-                    }
+                .padding(YangLayout.margin)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .presentationDetents([.medium, .large])
+        .task { await loadLink() }
+    }
+
+    @ViewBuilder
+    private var linkBlock: some View {
+        if let link {
+            Text(link)
+                .font(.footnote)
+                .foregroundStyle(YangTheme.text)
+                .textSelection(.enabled)
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .glassCard(radius: YangLayout.radiusRow)
+            HStack(spacing: 10) {
+                Button(copied ? "已复制" : "复制固定链接") {
+                    UIPasteboard.general.string = link
+                    copied = true
+                    YangAPI.haptic()
+                }
+                .font(.subheadline.weight(.semibold))
+                .yangGlassButton(prominent: true)
+                ShareLink(item: link) {
+                    Text("分享")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .yangGlassButton()
+            }
+        } else if loadingLink {
+            HStack(spacing: 8) {
+                ProgressView().tint(YangTheme.secondary)
+                Text("正在读取固定链接…")
+                    .font(.subheadline)
+                    .foregroundStyle(YangTheme.secondary)
+            }
+            .padding(.vertical, 8)
+        } else {
+            Text(linkFailed
+                 ? "固定链接读取失败（服务器还没开通或网络异常），稍后重试"
+                 : "还没有固定链接")
+                .font(.subheadline)
+                .foregroundStyle(YangTheme.secondary)
+            Button("重新读取") {
+                Task { await loadLink(force: true) }
+            }
+            .font(.subheadline.weight(.semibold))
+            .yangGlassButton(prominent: true)
+        }
+    }
+
+    @ViewBuilder
+    private var reportBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            YangSectionTitle("日报表")
+            Text("按今天（\(honorToday())）的门店数据产出日报表，产出后经营概览自动刷新。")
+                .font(.subheadline)
+                .foregroundStyle(YangTheme.secondary)
+                .lineSpacing(3)
+            Button(producing ? "产出中…" : "产出今日日报表") {
+                produceReport()
+            }
+            .font(.subheadline.weight(.semibold))
+            .yangGlassButton(prominent: true)
+            .disabled(producing)
+            if let reportResult, !reportResult.isEmpty {
+                Text(reportResult)
+                    .font(.subheadline)
+                    .foregroundStyle(YangTheme.text)
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
                     .padding(14)
                     .frame(maxWidth: .infinity,
                            alignment: .leading)
                     .glassCard(radius: YangLayout.radiusRow)
-                }
-                Spacer()
             }
-            .padding(YangLayout.margin)
+            if let reportFileURL {
+                HStack(spacing: 10) {
+                    ShareLink(item: reportFileURL) {
+                        Text("分享日报表文件")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .yangGlassButton(prominent: true)
+                }
+            }
+            if let reportFailed {
+                Text(reportFailed)
+                    .font(.footnote)
+                    .foregroundStyle(YangTheme.accent)
+            }
         }
-        .presentationDetents([.medium, .large])
     }
 
-    private func generate() {
-        generating = true
-        failed = false
+    private func loadLink(force: Bool = false) async {
+        if link == nil {
+            link = initialURL ?? HonorFixedUpload.cached
+            if let link { HonorFixedUpload.cache(link) }
+        }
+        guard force || link == nil else { return }
+        loadingLink = true
+        linkFailed = false
+        defer { loadingLink = false }
+        do {
+            if let fetched = try await HonorFixedUpload.fetch() {
+                link = fetched
+                copied = false
+                YangAPI.diag("honor_fixed_upload_loaded")
+            } else if link == nil {
+                linkFailed = true
+            }
+        } catch {
+            // Keep showing the cached fixed link offline;
+            // only a never-seen link surfaces the failure.
+            if link == nil { linkFailed = true }
+            YangAPI.diag("honor_fixed_upload_failed",
+                         YangAPI.friendly(error))
+        }
+    }
+
+    /// GET /api/store/daily.xlsx?date= — download the
+    /// generated 日报表 xlsx to a temp file, then offer it
+    /// through the system share sheet.
+    private func produceReport() {
+        guard !producing else { return }
+        producing = true
+        reportFailed = nil
+        reportFileURL = nil
         Task {
-            defer { generating = false }
+            defer { producing = false }
             do {
-                let data = try await YangAPI.data(YangAPI.request(
-                    "/api/honor/upload-link", method: "POST",
-                    body: [:], authorized: true))
-                link = try JSONDecoder().decode(
-                    HonorUploadLink.self, from: data)
-                YangAPI.diag("honor_upload_link_created")
+                let date = honorToday()
+                let data = try await YangAPI.data(
+                    YangAPI.request(
+                        "/api/store/daily.xlsx?date=\(date)",
+                        authorized: true))
+                let parts = date.split(separator: "-")
+                let name = parts.count == 3
+                    ? "日报量统计表"
+                        + "\(Int(parts[1]) ?? 0)月"
+                        + "\(Int(parts[2]) ?? 0)日.xlsx"
+                    : "日报表\(date).xlsx"
+                let url = FileManager.default
+                    .temporaryDirectory
+                    .appendingPathComponent(name)
+                try data.write(to: url, options: .atomic)
+                reportFileURL = url
+                reportResult = "日报表已产出：\(name)"
+                    + "（\(data.count / 1024) KB），点下面分享"
+                YangAPI.haptic()
+                YangAPI.diag("honor_daily_report_done",
+                             "bytes=\(data.count)")
+                onReportProduced()
             } catch {
-                failed = true
-                YangAPI.diag("honor_upload_link_failed",
+                reportFailed = "日报表产出失败："
+                    + YangAPI.friendly(error)
+                    + "，稍后重试"
+                YangAPI.diag("honor_daily_report_failed",
                              YangAPI.friendly(error))
             }
         }
     }
 }
-
-struct HonorUploadLink: Codable {
-    var url: String
-    var expiresAt: Int
-    var expiresHours: Int
-    enum CodingKeys: String, CodingKey {
-        case url
-        case expiresAt = "expires_at"
-        case expiresHours = "expires_hours"
-    }
-}
-
 
 /// 浏览偏好: 收藏 / 最近看过 / 常用分类, 只存本机.
 struct HonorPrefs: Codable {

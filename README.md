@@ -31,9 +31,11 @@
 - `YangApp/YangAPI.swift`：统一接口与认证。iOS 设备 token 存
   UserDefaults `yang-device-token`，所有请求以 Bearer 携带；
   服务器后台/网盘/远程接口只认这个令牌，无 web session。
-- `YangApp/HonorView.swift`：荣耀工作台（知识库 18 分类全文搜索、
-  条目增删改走云端 `/api/honor/catalog`；门店库存/经营/成本走
-  `/api/honor/store`；分析本地计算）。
+- `YangApp/HonorView.swift`：荣耀工作台单页融合（顶部经营概览：
+  今日销售滑卡/销售排名/本月明细/库存/成本，本地 store 计算 +
+  预留 `/api/honor/store/analysis` 容错升级；下方知识库看书章节，
+  条目增删改走云端 `/api/honor/catalog`，门店数据走
+  `/api/honor/store`；右上固定专属上传链接 + 日报表产出）。
 - `YangApp/SettingsView.swift`：本地设置（沉浸、常亮、保活、
   权限、检查更新）。
 - `YangApp/PushManager.swift` / `KeepAliveManager.swift`：推送
