@@ -45,8 +45,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench
-        MARKETING_VERSION: "2.8"
-        CURRENT_PROJECT_VERSION: "208"
+        MARKETING_VERSION: "2.9"
+        CURRENT_PROJECT_VERSION: "209"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
@@ -78,8 +78,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench.widget
-        MARKETING_VERSION: "2.8"
-        CURRENT_PROJECT_VERSION: "208"
+        MARKETING_VERSION: "2.9"
+        CURRENT_PROJECT_VERSION: "209"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic

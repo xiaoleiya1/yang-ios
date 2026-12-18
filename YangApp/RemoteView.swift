@@ -595,8 +595,14 @@ private struct RemoteViewer: View {
             .zIndex(2)
             sideChrome.zIndex(3)
         }
-        .statusBarHidden(true)
-        .persistentSystemOverlays(.hidden)
+        // Not fullscreen (2026-12-18): the picture stays
+        // inside the safe area so it never covers the
+        // iPhone status bar, and sits a little higher at
+        // the bottom so taps near the remote screen's
+        // bottom edge don't hit the home indicator.
+        .padding(.top, 2)
+        .padding(.bottom, 16)
+        .statusBarHidden(false)
         .onDisappear {
             sideChromeHideTask?.cancel()
             // Never leave the Windows button held down
@@ -1039,7 +1045,6 @@ private struct RemoteViewer: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
-        .ignoresSafeArea(.container, edges: .all)
     }
 
     private var sideHandle: some View {
@@ -1256,7 +1261,8 @@ private struct RemoteViewer: View {
                 RemoteGestureView(callbacks: gestureCallbacks(
                     fitted: rect, display: display))
             }
-            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 18,
+                                        style: .continuous))
             .onAppear {
                 viewportSize = geo.size
                 fittedRectState = rect
@@ -1271,7 +1277,6 @@ private struct RemoteViewer: View {
             .onChange(of: rect) { fittedRectState = $0 }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .ignoresSafeArea(.container, edges: .all)
     }
 
     private func fittedRect(in size: CGSize) -> CGRect {
