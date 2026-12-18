@@ -737,10 +737,11 @@ final class RemoteSession: NSObject, ObservableObject {
                 retriedAuth = true
                 closeSocket()
                 Task { [weak self] in
-                    guard await YangAPI.ensureSession(),
+                    guard await YangAPI.verifyToken(force: true),
                           let self, self.wantsRelay, self.task == nil
                     else {
-                        self?.message = text
+                        self?.relayOnline = false
+                        self?.message = "配对已失效，请重新配对"
                         return
                     }
                     self.openRelay()
