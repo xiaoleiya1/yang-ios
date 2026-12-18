@@ -1,12 +1,13 @@
 import Foundation
 import BackgroundTasks
 
-/// Notifications are Bark-only (2026-12-18): no APNs
-/// registration, no server-queue polling, no local
-/// notifications, no silent-audio / location keep-alive.
-/// Bark delivers to the lock screen and its tap opens a
-/// yang:// deep link. HomeStore forces the server settings
-/// `notifications_mode` to "bark" (see `syncBarkMode`).
+/// Notification channel is user-selectable (Bark / YANG),
+/// defaulting to Bark: Bark delivers to the lock screen
+/// with no keep-alive and no battery cost, and its tap
+/// opens a yang:// deep link. YANG mode only queues on the
+/// server for the in-app notification list — still no
+/// APNs registration, no silent-audio / location
+/// keep-alive, no background polling either way.
 ///
 /// What remains here is only the system-scheduled background
 /// refresh that keeps the Honor local database current —
@@ -14,9 +15,10 @@ import BackgroundTasks
 final class PushManager {
     static let shared = PushManager()
 
-    /// The one notification channel. Kept as a named constant
-    /// so call sites read as intent, not a magic string.
-    static let mode = "bark"
+    /// Default channel when the user has never chosen.
+    static let defaultMode = "bark"
+    /// The two selectable channels, in picker order.
+    static let modes = ["bark", "yang"]
 
     func registerBackgroundRefresh() {
         BGTaskScheduler.shared.register(

@@ -110,7 +110,6 @@ struct AlbumView: View {
     @State private var errorText = ""
     @State private var viewerIndex: Int?
     @State private var loadGeneration = 0
-    @State private var showStorage = false
 
     private let pageSize = 120
 
@@ -160,10 +159,6 @@ struct AlbumView: View {
                     items[index].favorite = changed.favorite
                 }
             })
-        }
-        .fullScreenCover(isPresented: $showStorage) {
-            StorageView(onBack: { showStorage = false })
-                .yangThemeScheme()
         }
     }
 
@@ -231,18 +226,14 @@ struct AlbumView: View {
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(YangTheme.secondary)
                 .padding(.leading, 4)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    albumCard("全部照片", "photo.on.rectangle",
-                              counts.total, "all")
-                    albumCard("收藏", "heart", counts.favorites,
-                              "favorites")
-                    albumCard("iPhone 备份册", "iphone", counts.ios,
-                              "ios")
-                    albumCard("安卓备份册", "smartphone",
-                              counts.android, "android")
-                }
-                .padding(.vertical, 2)
+            HStack(spacing: 8) {
+                albumCard("全部", "photo.on.rectangle",
+                          counts.total, "all")
+                albumCard("收藏", "heart", counts.favorites,
+                          "favorites")
+                albumCard("iPhone", "iphone", counts.ios, "ios")
+                albumCard("安卓", "smartphone",
+                          counts.android, "android")
             }
         }
     }
@@ -254,23 +245,23 @@ struct AlbumView: View {
             filter = value
             Task { await reload() }
         } label: {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
                 Image(systemName: symbol)
-                    .font(.system(size: 20, weight: .medium))
+                    .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(YangTheme.accent)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(YangTheme.text)
+                        .lineLimit(1)
                     Text("\(count) 项")
-                        .font(.caption)
+                        .font(.caption2)
                         .foregroundStyle(YangTheme.secondary)
                 }
             }
-            .padding(14)
-            .frame(width: 128, alignment: .leading)
-            .glassCard(radius: YangLayout.radiusCard,
-                       interactive: true,
+            .padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassCard(radius: 18, interactive: true,
                        tint: filter == value
                            ? YangTheme.accent.opacity(0.16) : nil)
         }
@@ -282,7 +273,6 @@ struct AlbumView: View {
             VStack(alignment: .leading, spacing: 16) {
                 tabPicker
                 PhotoBackupView(toast: toast)
-                StorageEntryRow { showStorage = true }
                 personalAlbums
                 if !errorText.isEmpty, items.isEmpty {
                     VStack(spacing: 10) {
@@ -314,10 +304,9 @@ struct AlbumView: View {
                                 .foregroundStyle(YangTheme.secondary)
                                 .padding(.leading, 4)
                             LazyVGrid(
-                                columns: Array(
-                                    repeating: GridItem(
-                                        .flexible(), spacing: 6),
-                                    count: 4),
+                                columns: [GridItem(
+                                    .adaptive(minimum: 76, maximum: 110),
+                                    spacing: 6)],
                                 spacing: 6) {
                                 ForEach(section.items) { item in
                                     AlbumCell(item: item)
@@ -357,7 +346,7 @@ struct AlbumView: View {
             }
             .padding(.horizontal, YangLayout.margin)
             .padding(.bottom, 32)
-            .frame(maxWidth: 640)
+            .frame(maxWidth: 900)
             .frame(maxWidth: .infinity)
         }
         .refreshable { await reload() }
@@ -470,6 +459,9 @@ private struct AlbumCell: View {
     @State private var image: UIImage?
 
     var body: some View {
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
         ZStack(alignment: .bottomLeading) {
             if let image {
                 Image(uiImage: image)
@@ -491,7 +483,7 @@ private struct AlbumCell: View {
                     .padding(5)
             }
         }
-        .aspectRatio(1, contentMode: .fit)
+            }
         .clipShape(RoundedRectangle(
             cornerRadius: 12, style: .continuous))
         .contentShape(RoundedRectangle(
@@ -857,10 +849,9 @@ private struct LocalAlbumView: View {
                                     .foregroundStyle(YangTheme.secondary)
                                     .padding(.leading, 4)
                                 LazyVGrid(
-                                    columns: Array(
-                                        repeating: GridItem(
-                                            .flexible(), spacing: 6),
-                                        count: 4),
+                                    columns: [GridItem(
+                                        .adaptive(minimum: 76, maximum: 110),
+                                        spacing: 6)],
                                     spacing: 6) {
                                     ForEach(section.assets,
                                             id: \.localIdentifier) {
@@ -884,7 +875,7 @@ private struct LocalAlbumView: View {
                     }
                     .padding(.horizontal, YangLayout.margin)
                     .padding(.bottom, 90)
-                    .frame(maxWidth: 640)
+                    .frame(maxWidth: 900)
                     .frame(maxWidth: .infinity)
                 }
                 .refreshable {
@@ -952,6 +943,9 @@ private struct LocalCell: View {
     @State private var image: UIImage?
 
     var body: some View {
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
         ZStack(alignment: .bottomLeading) {
             if let image {
                 Image(uiImage: image)
@@ -976,7 +970,7 @@ private struct LocalCell: View {
             }
             .padding(5)
         }
-        .aspectRatio(1, contentMode: .fit)
+            }
         .clipShape(RoundedRectangle(
             cornerRadius: 12, style: .continuous))
         .contentShape(RoundedRectangle(

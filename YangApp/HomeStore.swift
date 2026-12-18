@@ -69,7 +69,7 @@ final class HomeStore: ObservableObject {
         var reminders: [Reminder]?
     }
 
-    struct CustomTool: Decodable, Identifiable {
+    struct CustomTool: Codable, Identifiable, Equatable {
         var name: String
         var description: String?
         var path: String
@@ -78,6 +78,8 @@ final class HomeStore: ObservableObject {
 
     private struct SettingsPayload: Decodable {
         var cards: [String: Bool]?
+        var cardsOrder: [String]?
+        var navColumns: Int?
         var notifications: Bool?
         var notificationsMode: String?
         var pushRules: [String: PushRule]?
@@ -87,6 +89,8 @@ final class HomeStore: ObservableObject {
 
         enum CodingKeys: String, CodingKey {
             case cards, notifications
+            case cardsOrder = "cards_order"
+            case navColumns = "nav_columns"
             case notificationsMode = "notifications_mode"
             case pushRules = "push_rules"
             case hiddenTools = "hidden_tools"
@@ -195,19 +199,36 @@ final class HomeStore: ObservableObject {
             LiveActivityManager.shared.apply()
         }
     }
-    /// Notification delivery is Bark-only (2026-12-18): no
-    /// mode choice, no in-app queue polling, no keep-alive.
-    /// Fixed to "bark"; `fetchSettings` syncs the server
-    /// settings back to bark whenever it reports otherwise.
+    /// Notification channel: "bark" (default, lock-screen,
+    /// no keep-alive / battery cost) or "yang" (server queue
+    /// shown in the in-app notification list, also no
+    /// keep-alive). Persisted locally so the picker shows
+    /// the last choice immediately; the server setting is
+    /// the dispatch truth and `fetchSettings` adopts it.
     @Published private(set) var notificationsMode: String = {
-        UserDefaults.standard.set(PushManager.mode,
-                                  forKey: "yang-notify-mode")
-        return PushManager.mode
-    }()
-    /// One bark-sync POST in flight / already confirmed, so
-    /// the 60s settings fetch does not re-POST forever.
-    private var barkSyncDone = false
+        let saved = UserDefaults.standard.string(
+            forKey: "yang-notify-mode")
+        return PushManager.modes.contains(saved ?? "")
+            ? saved! : PushManager.defaultMode
+    }() {
+        didSet {
+            UserDefaults.standard.set(notificationsMode,
+                                      forKey: "yang-notify-mode")
+        }
+    }
+    /// A mode POST is in flight; the picker is optimistic
+    /// and rolls back if the server does not confirm.
+    private var switchingNotificationsMode = false
+    private var lastModeChangeAt = Date.distantPast
     @Published var pushRules: [String: PushRule] = [:]
+    /// Home layout from 后台 → 首页设置: swipe-card order
+    /// and nav tiles per row (2–4). Server settings are
+    /// the truth; defaults match the old fixed layout.
+    static let homeCardKeys = ["greeting", "notifications",
+                               "sunset", "server"]
+    @Published var cardsOrder: [String] = HomeStore.homeCardKeys
+    @Published var navColumns: Int = 2
+    private var lastHomeLayoutChangeAt = Date.distantPast
     @Published var hiddenTools: [String] = []
     @Published var toolsOrder: [String] = []
     @Published var customTools: [CustomTool] = []
@@ -253,8 +274,10 @@ final class HomeStore: ObservableObject {
                 self?.fetchSettings()
             }
         })
-        // No presence heartbeat: it only fed auto-mode
-        // online/offline switching, which Bark-only removed.
+        // No presence heartbeat and no keep-alive in either
+        // channel: Bark pushes to the lock screen itself,
+        // YANG records wait in the server queue until the
+        // app next fetches history in the foreground.
         NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil, queue: .main) { [weak self] _ in
@@ -340,21 +363,57 @@ final class HomeStore: ObservableObject {
             guard let payload = await fetch(request("api/settings"),
                                             as: SettingsPayload.self)
             else { return }
-            cards = payload.cards ?? [:]
+            // cards/layout adopt below, guarded against a
+            // fetch that started before a 首页设置 edit.
             // A settings fetch that started before a bell tap
             // must not flip the switch back when it lands.
             if Date().timeIntervalSince(lastToggleAt) > 10 {
                 notificationsOn = payload.notifications != false
             }
-            if payload.notificationsMode != PushManager.mode {
-                syncBarkMode()
-            } else {
-                barkSyncDone = true
-            }
+            // Adopt the server channel (dispatch truth), but
+            // a fetch that started before a picker tap must
+            // not flip the selection back when it lands. A
+            // legacy "auto"/missing value migrates to the
+            // Bark default instead of leaving the picker
+            // with nothing selected.
             if let rules = payload.pushRules { pushRules = rules }
-            hiddenTools = payload.hiddenTools ?? []
-            toolsOrder = payload.toolsOrder ?? []
-            customTools = payload.customTools ?? []
+            if !switchingNotificationsMode,
+               Date().timeIntervalSince(lastModeChangeAt) > 10 {
+                if let mode = payload.notificationsMode,
+                   PushManager.modes.contains(mode) {
+                    notificationsMode = mode
+                    // Rules saved under the old forced-Bark
+                    // build pin bark per source and would
+                    // override a YANG choice; re-pin them.
+                    if pushRules.values.contains(
+                        where: { $0.channel != mode }) {
+                        postNotificationsMode(mode, rollbackTo: nil)
+                    }
+                } else if payload.notificationsMode
+                            != PushManager.defaultMode {
+                    notificationsMode = PushManager.defaultMode
+                    postNotificationsMode(
+                        PushManager.defaultMode, rollbackTo: nil)
+                }
+            }
+            // A fetch that started before a 首页设置 edit
+            // must not flip the layout back when it lands.
+            if Date().timeIntervalSince(
+                lastHomeLayoutChangeAt) > 10 {
+                cards = payload.cards ?? [:]
+                if let order = payload.cardsOrder {
+                    let known = order.filter {
+                        Self.homeCardKeys.contains($0) }
+                    cardsOrder = known + Self.homeCardKeys.filter {
+                        !known.contains($0) }
+                }
+                if let columns = payload.navColumns {
+                    navColumns = min(4, max(2, columns))
+                }
+                hiddenTools = payload.hiddenTools ?? []
+                toolsOrder = payload.toolsOrder ?? []
+                customTools = payload.customTools ?? []
+            }
         }
     }
 
@@ -393,9 +452,10 @@ final class HomeStore: ObservableObject {
     }
 
     func toggleNotifications() {
-        // Bark delivers, so YANG needs no local notification
-        // permission of its own; the switch is purely the
-        // server-side on/off for Bark sending.
+        // Neither channel needs a local notification
+        // permission of its own (Bark has its own APNs, YANG
+        // is the in-app list); the switch is purely the
+        // server-side on/off for sending.
         performToggle()
     }
 
@@ -425,14 +485,26 @@ final class HomeStore: ObservableObject {
         }
     }
 
-    /// Force the server settings to Bark-only. Called from
-    /// `fetchSettings` whenever the server reports a mode
-    /// other than bark (old auto/yang value, or missing).
-    /// Retried on the next settings fetch until confirmed.
-    func syncBarkMode() {
-        guard !barkSyncDone else { return }
-        barkSyncDone = true
+    /// Picker tap: switch channel optimistically so the
+    /// segmented control moves at once, confirm with the
+    /// server, roll back visibly if it does not confirm.
+    func setNotificationsMode(_ mode: String) {
+        guard PushManager.modes.contains(mode),
+              mode != notificationsMode,
+              !switchingNotificationsMode else { return }
+        let previous = notificationsMode
+        notificationsMode = mode
+        lastModeChangeAt = Date()
+        YangAPI.haptic()
+        postNotificationsMode(mode, rollbackTo: previous)
+        if mode == "yang" { fetchHistory() }
+    }
+
+    private func postNotificationsMode(_ mode: String,
+                                       rollbackTo previous: String?) {
+        switchingNotificationsMode = true
         Task {
+            defer { switchingNotificationsMode = false }
             struct Payload: Decodable {
                 var ok: Bool?
                 var notificationsMode: String?
@@ -446,25 +518,56 @@ final class HomeStore: ObservableObject {
             request.setValue("application/json",
                              forHTTPHeaderField: "Content-Type")
             request.httpBody = try? JSONSerialization.data(
-                withJSONObject: ["mode": PushManager.mode])
+                withJSONObject: ["mode": mode])
             guard let payload = await fetch(request, as: Payload.self),
                   payload.ok == true,
-                  payload.notificationsMode == PushManager.mode else {
-                barkSyncDone = false
-                YangAPI.diag("notify_bark_sync_failed")
+                  payload.notificationsMode == mode else {
+                if let previous {
+                    notificationsMode = previous
+                    showTransient("通知方式切换失败，检查网络后重试")
+                }
+                YangAPI.diag("notify_mode_switch_failed", mode)
                 return
             }
-            UserDefaults.standard.set(PushManager.mode,
-                                      forKey: "yang-notify-mode")
-            YangAPI.diag("notify_bark_synced")
+            lastModeChangeAt = Date()
+            // Per-source rules pin their own channel server-
+            // side and would override the new global choice,
+            // so re-pin every saved rule to the chosen
+            // channel (enabled state untouched).
+            if !pushRules.isEmpty {
+                let rules: [String: [String: Any]] =
+                    pushRules.mapValues {
+                        ["enabled": $0.enabled != false,
+                         "channel": mode]
+                    }
+                let result = try? await YangAPI.json(
+                    "/api/notifications/rules", method: "POST",
+                    body: ["rules": rules], authorized: true)
+                if result?["ok"] as? Bool == true {
+                    pushRules = pushRules.mapValues {
+                        PushRule(enabled: $0.enabled, channel: mode)
+                    }
+                } else {
+                    if previous != nil {
+                        showTransient("推送来源同步失败")
+                    }
+                    YangAPI.diag("notify_rules_sync_failed", mode)
+                }
+            }
+            if previous != nil {
+                showTransient(mode == "bark"
+                    ? "通知方式：Bark 锁屏推送"
+                    : "通知方式：YANG 软件内接收")
+            }
+            YangAPI.diag("notify_mode_switched", mode)
         }
     }
 
-    func setPushRule(source: String, enabled: Bool,
-                     channel: String = PushManager.mode) {
-        // Bark-only: whatever a stale rule carried, saving a
-        // rule re-pins its channel to bark.
-        let channel = PushManager.mode
+    func setPushRule(source: String, enabled: Bool) {
+        // A rule follows the currently chosen channel;
+        // pinning bark here would silently override a
+        // YANG selection the next time dispatch resolves.
+        let channel = notificationsMode
         pushRules[source] = PushRule(enabled: enabled,
                                      channel: channel)
         Task {
@@ -477,6 +580,126 @@ final class HomeStore: ObservableObject {
                 fetchSettings()
             }
         }
+    }
+
+    // MARK: - 首页设置 (后台二级菜单 only)
+
+    /// Optimistic local edit + server patch; on failure
+    /// say so and re-adopt the server truth after the
+    /// guard window instead of silently diverging.
+    private func postHomeSettings(_ patch: [String: Any]) {
+        lastHomeLayoutChangeAt = Date()
+        Task {
+            let result = try? await YangAPI.json(
+                "/api/settings", method: "POST",
+                body: patch, authorized: true)
+            if result?.isEmpty != false {
+                showTransient("首页设置保存失败，检查网络后重试")
+                YangAPI.diag("home_layout_save_failed")
+                try? await Task.sleep(
+                    nanoseconds: 11_000_000_000)
+                fetchSettings()
+            }
+        }
+    }
+
+    func setCardEnabled(_ key: String, _ on: Bool) {
+        cards[key] = on
+        // greeting merged time+weather; keep the legacy
+        // keys in step so old readers agree.
+        if key == "greeting" {
+            cards["time"] = on
+            cards["weather"] = on
+        }
+        postHomeSettings(["cards": cards])
+    }
+
+    func moveCard(_ key: String, by offset: Int) {
+        guard let index = cardsOrder.firstIndex(of: key)
+        else { return }
+        let target = index + offset
+        guard cardsOrder.indices.contains(target) else { return }
+        cardsOrder.swapAt(index, target)
+        YangAPI.haptic()
+        postHomeSettings(["cards_order": cardsOrder])
+    }
+
+    func setNavColumns(_ columns: Int) {
+        navColumns = min(4, max(2, columns))
+        postHomeSettings(["nav_columns": navColumns])
+    }
+
+    func setToolHidden(_ path: String, _ hidden: Bool) {
+        if hidden {
+            if !hiddenTools.contains(path) {
+                hiddenTools.append(path)
+            }
+        } else {
+            hiddenTools.removeAll { $0 == path }
+        }
+        postHomeSettings(["hidden_tools": hiddenTools])
+    }
+
+    /// `ordered` is the full nav list (built-in + custom,
+    /// hidden included) as shown in 首页设置.
+    func moveTool(_ path: String, in ordered: [String],
+                  by offset: Int) {
+        var list = ordered
+        guard let index = list.firstIndex(of: path)
+        else { return }
+        let target = index + offset
+        guard list.indices.contains(target) else { return }
+        list.swapAt(index, target)
+        toolsOrder = list
+        YangAPI.haptic()
+        postHomeSettings(["tools_order": list])
+    }
+
+    private func customToolsPatch() -> [[String: Any]] {
+        customTools.map {
+            ["name": $0.name,
+             "description": $0.description ?? "",
+             "path": $0.path]
+        }
+    }
+
+    /// Add or replace (same path) a custom nav page.
+    /// `replacing` carries the old path when editing, so
+    /// order/hidden entries follow a changed address.
+    func saveCustomTool(_ tool: CustomTool,
+                        replacing oldPath: String? = nil) {
+        if let oldPath, oldPath != tool.path {
+            toolsOrder = toolsOrder.map {
+                $0 == oldPath ? tool.path : $0 }
+            hiddenTools = hiddenTools.map {
+                $0 == oldPath ? tool.path : $0 }
+            customTools.removeAll { $0.path == oldPath }
+        }
+        if let index = customTools.firstIndex(
+            where: { $0.path == tool.path }) {
+            customTools[index] = tool
+        } else {
+            customTools.append(tool)
+            if !toolsOrder.contains(tool.path) {
+                toolsOrder.append(tool.path)
+            }
+        }
+        postHomeSettings([
+            "custom_tools": customToolsPatch(),
+            "tools_order": toolsOrder,
+            "hidden_tools": hiddenTools,
+        ])
+    }
+
+    func deleteCustomTool(_ path: String) {
+        customTools.removeAll { $0.path == path }
+        toolsOrder.removeAll { $0 == path }
+        hiddenTools.removeAll { $0 == path }
+        postHomeSettings([
+            "custom_tools": customToolsPatch(),
+            "tools_order": toolsOrder,
+            "hidden_tools": hiddenTools,
+        ])
     }
 
     func clearHistory() {

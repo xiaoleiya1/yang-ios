@@ -4,7 +4,7 @@ import CoreLocation
 import UserNotifications
 import UIKit
 
-/// Settings = this iPhone only: Bark notification and
+/// Settings = this iPhone only: notification channel and
 /// display switches, the admin entry, permission status and
 /// version. Management lives in 后台， downloads on the web
 /// download page — neither is duplicated here. Entering the
@@ -92,7 +92,7 @@ struct SettingsView: View {
                     .padding(.horizontal, YangLayout.margin)
                     .padding(.top, 8)
                     .padding(.bottom, 32)
-                    .frame(maxWidth: 640)
+                    .frame(maxWidth: 900)
                     .frame(maxWidth: .infinity)
                 }
                 .scrollIndicators(.hidden)
@@ -163,13 +163,13 @@ struct SettingsView: View {
         .yangGroupedCard()
     }
 
-    /// One 本机 card: Bark notification + display switches.
-    /// Notifications are Bark-only — no mode picker, no
-    /// keep-alive toggles (2026-12-18).
+    /// One 本机 card: notification channel + display
+    /// switches. Bark (default) is lock-screen push with
+    /// no keep-alive; YANG is the in-app list. No
+    /// keep-alive toggles either way (2026-12-18).
     private var localCard: some View {
         SettingsSection("本机") {
-            SettingsValueRow("通知方式", symbol: "bell.badge.fill",
-                             value: "Bark")
+            notificationModeRow
             SettingsRowDivider()
             SettingsToggleRow("通知接收", symbol: "bell.fill",
                               isOn: notificationsBinding)
@@ -199,6 +199,34 @@ struct SettingsView: View {
             SettingsToggleRow("触感反馈", symbol: "hand.tap.fill",
                               isOn: $haptics)
         }
+    }
+
+    /// Tappable Bark / YANG segmented choice. The old row
+    /// was static text with a chevron, so it looked
+    /// tappable but did nothing.
+    private var notificationModeRow: some View {
+        HStack(spacing: 12) {
+            SettingsRowIcon(symbol: "bell.badge.fill")
+            VStack(alignment: .leading, spacing: 2) {
+                Text("通知方式")
+                Text(store.notificationsMode == "yang"
+                     ? "软件内接收 · 不保活"
+                     : "锁屏推送 · 不耗电")
+                    .font(.caption)
+                    .foregroundStyle(YangTheme.secondary)
+            }
+            Spacer(minLength: 8)
+            Picker("通知方式", selection: Binding(
+                get: { store.notificationsMode },
+                set: { store.setNotificationsMode($0) })) {
+                Text("Bark").tag("bark")
+                Text("YANG").tag("yang")
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 150)
+            .accessibilityLabel("通知方式")
+        }
+        .padding(.vertical, 10)
     }
 
     private func openSystemSettings() {

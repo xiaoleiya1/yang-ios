@@ -34,8 +34,6 @@ struct HomeView: View {
     @State private var dragIsHorizontal: Bool?
     @State private var isPaging = false
     /// Transient card name shown under the card while swiping.
-    @State private var showCardLabel = false
-    @State private var hideLabelTask: Task<Void, Never>?
     /// Card a widget tap asked for; weather/sunset may not exist
     /// until location data lands, so keep it pending and retry.
     @State private var pendingCard: String?
@@ -59,12 +57,11 @@ struct HomeView: View {
 
     private enum Card: String, CaseIterable, Identifiable {
         var id: String { rawValue }
-        case greeting, notifications, weather, sunset, server
+        case greeting, notifications, sunset, server
         var label: String {
             switch self {
-            case .greeting: return "问候"
+            case .greeting: return "时间天气"
             case .notifications: return "通知"
-            case .weather: return "天气"
             case .sunset: return "日落"
             case .server: return "服务器"
             }
@@ -72,21 +69,25 @@ struct HomeView: View {
     }
 
     private var cards: [Card] {
-        Card.allCases.filter { card in
+        // Order + visibility from 后台 → 首页设置.
+        let ordered = store.cardsOrder.compactMap {
+            Card(rawValue: $0) }
+            + Card.allCases.filter {
+                !store.cardsOrder.contains($0.rawValue) }
+        let visible = ordered.filter { card in
             switch card {
             case .greeting:
                 return store.cardEnabled("greeting")
-                    || store.cardEnabled("time")
             case .notifications:
-                return true
-            case .weather:
-                return store.cardEnabled("weather") && store.weather != nil
+                return store.cardEnabled("notifications")
             case .sunset:
                 return store.cardEnabled("sunset") && store.sunTimes != nil
             case .server:
                 return store.cardEnabled("server")
             }
         }
+        // Never an empty pager (all off / no sunset data).
+        return visible.isEmpty ? [.greeting] : visible
     }
 
     private var selectedCard: Card {
@@ -114,7 +115,7 @@ struct HomeView: View {
             .padding(.horizontal, YangLayout.margin)
             .padding(.top, 4)
             .padding(.bottom, 32)
-            .frame(maxWidth: 640)
+            .frame(maxWidth: 900)
             .frame(maxWidth: .infinity)
         }
         .scrollIndicators(.hidden)
@@ -141,8 +142,6 @@ struct HomeView: View {
             // up if a swipe is interrupted by navigation.
             isPaging = false
             dragIsHorizontal = nil
-            hideLabelTask?.cancel()
-            showCardLabel = false
         }
         .onChange(of: cards.count) { count in
             if currentCard >= count { currentCard = max(count - 1, 0) }
@@ -178,7 +177,8 @@ struct HomeView: View {
         }
         guard let pendingCard,
               let index = cards.firstIndex(where: {
-                  $0.rawValue == pendingCard
+                  $0.rawValue == (pendingCard == "weather"
+                      ? "greeting" : pendingCard)
               }) else { return }
         currentCard = index
         self.pendingCard = nil
@@ -231,14 +231,13 @@ struct HomeView: View {
         if let transient = store.transient { return transient }
         switch nearestCard {
         case .greeting:
-            return Self.greeting()
-        case .notifications:
-            return "通知记录"
-        case .weather:
-            let parts = [store.place, store.weather?.word ?? "",
+            let parts = [Self.greeting(), store.place,
+                         store.weather?.word ?? "",
                          store.weather.map { "\(Int($0.temp.rounded()))°" }
                             ?? ""].filter { !$0.isEmpty }
             return parts.joined(separator: " · ")
+        case .notifications:
+            return "通知记录"
         case .sunset:
             guard let sunset = store.sunTimes?.sunset else { return "日落" }
             return "日落 \(Self.timeText(sunset))"
@@ -358,12 +357,12 @@ struct HomeView: View {
                 }
             }
             .frame(width: geo.size.width, height: 200)
+            .clipped()
             .contentShape(Rectangle())
             .simultaneousGesture(pagerDrag(width: geo.size.width))
         }
         .frame(height: 200)
         .padding(.horizontal, -YangLayout.margin)
-        .overlay(alignment: .bottom) { cardLabel }
     }
 
     private func pagerDrag(width: CGFloat) -> some Gesture {
@@ -377,7 +376,6 @@ struct HomeView: View {
                     dragStartPosition = pagePosition
                     dragLockTranslation = value.translation
                     isPaging = true
-                    revealCardLabel()
                 }
                 guard dragIsHorizontal == true,
                       let start = dragStartPosition,
@@ -409,7 +407,6 @@ struct HomeView: View {
                 }
                 if target != currentCard { currentCard = target }
                 isPaging = false
-                scheduleHideCardLabel()
             }
     }
 
@@ -421,50 +418,12 @@ struct HomeView: View {
         return position
     }
 
-    /// Card name overlaid on the card, only while swiping.
-    @ViewBuilder
-    private var cardLabel: some View {
-        if showCardLabel {
-            Text(selectedCard.label)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(YangTheme.text)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .glassCapsule(tint: YangTheme.accent.opacity(0.14))
-                .padding(.bottom, 12)
-                .contentTransition(.opacity)
-                .animation(YangMotion.quick,
-                           value: selectedCard)
-                .transition(.opacity.combined(
-                    with: .move(edge: .top)))
-        }
-    }
-
-    private func revealCardLabel() {
-        hideLabelTask?.cancel()
-        withAnimation(YangMotion.spring) {
-            showCardLabel = true
-        }
-    }
-
-    private func scheduleHideCardLabel() {
-        hideLabelTask?.cancel()
-        hideLabelTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 900_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(YangMotion.spring) {
-                showCardLabel = false
-            }
-        }
-    }
-
     @ViewBuilder
     private func cardView(_ card: Card) -> some View {
         Group {
         switch card {
         case .greeting: greetingCard
         case .notifications: notificationsCard
-        case .weather: weatherCard
         case .sunset: sunsetCard
         case .server: serverCard
         }
@@ -510,9 +469,28 @@ struct HomeView: View {
                             .monospacedDigit()
                     }
                     .foregroundStyle(YangTheme.text)
-                    Text(Self.dateText(now))
-                        .font(.footnote)
-                        .foregroundStyle(YangTheme.secondary)
+                    HStack(alignment: .center, spacing: 12) {
+                        Text(Self.dateText(now))
+                            .font(.footnote)
+                            .foregroundStyle(YangTheme.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        if let weather = store.weather {
+                            Image(systemName: weather.symbol)
+                                .font(.system(size: 30))
+                                .symbolRenderingMode(.multicolor)
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text("\(Int(weather.temp.rounded()))° \(weather.word)")
+                                    .font(.headline)
+                                    .foregroundStyle(YangTheme.text)
+                                    .lineLimit(1)
+                                Text(store.place)
+                                    .font(.footnote)
+                                    .foregroundStyle(YangTheme.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
                     Spacer()
                     dayProgress(now)
                 }
@@ -564,33 +542,6 @@ struct HomeView: View {
         }
         .contentShape(RoundedRectangle(cornerRadius: YangLayout.radiusHero))
         .onTapGesture { onOpenNotifications() }
-    }
-
-    private var weatherCard: some View {
-        cardShell(interactive: true) {
-            HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(store.weather.map {
-                        "\(Int($0.temp.rounded()))°" } ?? "--°")
-                        .font(.system(size: 56, weight: .semibold,
-                                      design: .rounded))
-                        .foregroundStyle(YangTheme.text)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                    Text([store.place, store.weather?.word ?? ""]
-                        .filter { !$0.isEmpty }
-                        .joined(separator: " · "))
-                        .font(.footnote)
-                        .foregroundStyle(YangTheme.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                Image(systemName: store.weather?.symbol ?? "cloud.fill")
-                    .font(.system(size: 48))
-                    .symbolRenderingMode(.multicolor)
-            }
-            .frame(maxHeight: .infinity)
-        }
     }
 
     private var sunsetCard: some View {
@@ -798,7 +749,7 @@ struct HomeView: View {
                     }.buttonStyle(.plain)
                 }.foregroundStyle(YangTheme.text)
                 switch card {
-                case .greeting, .weather:
+                case .greeting:
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         VStack(alignment: .leading, spacing: 8) {
                             Text(Self.greeting(context.date))
@@ -912,6 +863,7 @@ struct HomeView: View {
         var name: String
         var symbol: String
         var path: String
+        var description: String? = nil
         var action: () -> Void
         var id: String { path }
     }
@@ -940,8 +892,9 @@ struct HomeView: View {
                 name: custom.name,
                 symbol: "safari",
                 path: custom.path,
+                description: custom.description,
                 action: {
-                    if let url = URL(string: custom.path) {
+                    if let url = Self.customURL(custom.path) {
                         browserURL = BrowserURL(url: url)
                     }
                 }))
@@ -955,16 +908,32 @@ struct HomeView: View {
             }
     }
 
-    /// No section title, no descriptions: two quiet tiles,
-    /// icon over name. The names say everything.
+    /// Custom nav address: full URL as-is, bare domain
+    /// gets https, "/path" resolves against the server.
+    static func customURL(_ raw: String) -> URL? {
+        let text = raw.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return nil }
+        if text.hasPrefix("/") {
+            return URL(string: text, relativeTo: HomeStore.base)?
+                .absoluteURL
+        }
+        if text.contains("://") { return URL(string: text) }
+        return URL(string: "https://" + text)
+    }
+
+    /// Nav tiles per row from 后台 → 首页设置 (2–4).
+    /// Built-ins stay icon+name; a custom page also
+    /// shows the 介绍 written for it in 首页设置.
     private var tools: some View {
         YangGlassContainer(spacing: 12) {
             LazyVGrid(
-                columns: [GridItem(.flexible(), spacing: 12),
-                          GridItem(.flexible(), spacing: 12)],
+                columns: Array(
+                    repeating: GridItem(.flexible(), spacing: 12),
+                    count: min(4, max(2, store.navColumns))),
                 spacing: 12) {
                 ForEach(homeTools) { tool in
                     toolTile(tool.name, symbol: tool.symbol,
+                             description: tool.description,
                              action: tool.action)
                 }
             }
@@ -973,6 +942,7 @@ struct HomeView: View {
     }
 
     private func toolTile(_ name: String, symbol: String,
+                          description: String? = nil,
                           action: @escaping () -> Void) -> some View {
         Button {
             haptic()
@@ -987,9 +957,17 @@ struct HomeView: View {
                     .font(.headline)
                     .foregroundStyle(YangTheme.text)
                     .lineLimit(1)
+                if let description,
+                   !description.isEmpty {
+                    Text(description)
+                        .font(.caption)
+                        .foregroundStyle(YangTheme.secondary)
+                        .lineLimit(2)
+                }
             }
             .padding(16)
-            .frame(maxWidth: .infinity, minHeight: 96,
+            .frame(maxWidth: .infinity,
+                   minHeight: store.navColumns >= 3 ? 84 : 96,
                    alignment: .topLeading)
             .glassCard(radius: YangLayout.radiusCard, interactive: true)
             .contentShape(RoundedRectangle(cornerRadius: YangLayout.radiusCard))

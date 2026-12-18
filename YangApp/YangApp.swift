@@ -19,8 +19,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
-        // Bark-only notifications: no APNs registration, no
-        // queue polling, no keep-alive (2026-12-18).
+        // Notification channel defaults to Bark; no APNs
+        // registration, no queue polling, no keep-alive in
+        // either Bark or YANG mode (2026-12-18).
         PushManager.shared.registerBackgroundRefresh()
         // 屏幕常亮 is persisted, but was only applied when the toggle
         // changed in settings, so it silently reset on every launch.

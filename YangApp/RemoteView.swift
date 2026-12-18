@@ -1982,7 +1982,7 @@ struct AndroidControlSheet: View {
             .padding(.horizontal, YangLayout.margin)
             .padding(.top, 18)
             .padding(.bottom, 20)
-            .frame(maxWidth: 640)
+            .frame(maxWidth: 900)
             .frame(maxWidth: .infinity)
         }
         .foregroundStyle(YangTheme.text)

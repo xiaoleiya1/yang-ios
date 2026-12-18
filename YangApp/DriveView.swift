@@ -64,7 +64,6 @@ struct DriveView: View {
     @State private var pendingAdd: AddAction?
     @State private var pressedAdd: AddAction?
     @State private var showUploadLink = false
-    @State private var showStorage = false
     /// 横向列表 / 纵向网格排版，记住选择。
     @AppStorage("yang-drive-grid") private var gridLayout = false
     @State private var searchTask: Task<Void, Never>?
@@ -204,20 +203,6 @@ struct DriveView: View {
                             .yangGlassID("add", in: glassNamespace)
                             Button {
                                 YangAPI.haptic()
-                                showStorage = true
-                            } label: {
-                                Image(systemName: "externaldrive.fill")
-                                    .font(.system(size: 14,
-                                                  weight: .medium))
-                                    .foregroundStyle(YangTheme.text)
-                                    .frame(width: 38, height: 38)
-                                    .glassCapsule()
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("备份存储设置")
-                            .yangGlassID("storage", in: glassNamespace)
-                            Button {
-                                YangAPI.haptic()
                                 withAnimation(YangMotion.spring) {
                                     gridLayout.toggle()
                                 }
@@ -288,10 +273,6 @@ struct DriveView: View {
         }
         .sheet(isPresented: $showUploadLink) {
             UploadLinkSheet(parent: parent, toast: toast)
-                .yangThemeScheme()
-        }
-        .fullScreenCover(isPresented: $showStorage) {
-            StorageView(onBack: { showStorage = false })
                 .yangThemeScheme()
         }
         .sheet(isPresented: $showAddSheet,
@@ -636,9 +617,8 @@ struct DriveView: View {
                     }
                     if !sortedItems.isEmpty && gridLayout {
                         LazyVGrid(columns: [
-                            GridItem(.flexible(), spacing: 12),
-                            GridItem(.flexible(), spacing: 12),
-                            GridItem(.flexible(), spacing: 12),
+                            GridItem(.adaptive(minimum: 104),
+                                     spacing: 12),
                         ], spacing: 12) {
                             ForEach(sortedItems) { item in
                                 itemGridCell(item)
@@ -681,7 +661,7 @@ struct DriveView: View {
                 }
                 .padding(.horizontal, YangLayout.margin)
                 .padding(.bottom, 32)
-                .frame(maxWidth: 640)
+                .frame(maxWidth: 900)
                 .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.hidden)

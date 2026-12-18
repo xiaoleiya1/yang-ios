@@ -12,9 +12,9 @@ import UIKit
 ///     No keep-copy option: target=pc deletes the server
 ///     relay copy once the PC ack hash verifies; only the
 ///     explicit server/both targets keep a server copy.
-///     The top-right 自动删服务器副本 switch is that same
-///     contract as a toggle: on = target pc, off = target
-///     both (server copy kept alongside the PC copy).
+///     There is no separate keep-copy switch: the target
+///     rows themselves state what happens to the server
+///     copy (pc deletes the relay after ack, both keeps it).
 /// - GET /api/storage/status
 ///     {online, name, total_bytes, used_bytes, queue_count,
 ///      lan_url, lan_token, ...}
@@ -60,9 +60,7 @@ struct StorageView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let onBack {
-                NativePageHeader(title: "备份存储", onBack: onBack) {
-                    autoDeleteToggle
-                }
+                NativePageHeader(title: "备份存储", onBack: onBack)
             }
             Group {
                 if unlocked == nil {
@@ -86,16 +84,6 @@ struct StorageView: View {
         .navigationTitle(onBack == nil ? "备份存储" : "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbar {
-            // Pushed from Settings the nav bar owns the
-            // top-right corner; the full-screen presentation
-            // puts the same switch in NativePageHeader.
-            if onBack == nil {
-                ToolbarItem(placement: .topBarTrailing) {
-                    autoDeleteToggle
-                }
-            }
-        }
         .task {
             guard unlocked == nil else { return }
             let ok = await YangAPI.ensureSession()
@@ -116,45 +104,35 @@ struct StorageView: View {
         }
     }
 
-    /// Top-right switch: PC 确认后自动删服务器副本.
-    /// On = 备份目标 Windows 电脑 (relay copy deleted after
-    /// the PC ack hash verifies); off = 双份 (server copy
-    /// kept). Same server contract as the target list below,
-    /// so the two controls can never disagree.
-    private var autoDeleteToggle: some View {
-        HStack(spacing: 6) {
-            Text("自动删服务器副本")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(YangTheme.text)
-                .lineLimit(1)
-            Toggle("", isOn: Binding(
-                get: { target == "pc" },
-                set: { save(target: $0 ? "pc" : "both") }))
-                .labelsHidden()
-                .tint(YangTheme.accent)
-                .disabled(!settingsLoaded || saving)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .glassCapsule(interactive: false)
-        .accessibilityLabel("自动删服务器副本")
-    }
-
     private var content: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: YangLayout.sectionGap) {
-                targetSection
-                statusSection
-                indexSection
+        GeometryReader { geo in
+            ScrollView {
+                VStack(alignment: .leading,
+                       spacing: YangLayout.sectionGap) {
+                    // 横屏/宽屏：目标与电脑状态并排，
+                    // 竖屏上下排，同一套玻璃卡片。
+                    if geo.size.width >= 720 {
+                        HStack(alignment: .top, spacing: 16) {
+                            targetSection
+                                .frame(maxWidth: .infinity)
+                            statusSection
+                                .frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        targetSection
+                        statusSection
+                    }
+                    indexSection
+                }
+                .padding(.horizontal, YangLayout.margin)
+                .padding(.top, 8)
+                .padding(.bottom, 32)
+                .frame(maxWidth: 980)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, YangLayout.margin)
-            .padding(.top, 8)
-            .padding(.bottom, 32)
-            .frame(maxWidth: 640)
-            .frame(maxWidth: .infinity)
+            .scrollIndicators(.hidden)
+            .refreshable { await loadAll() }
         }
-        .scrollIndicators(.hidden)
-        .refreshable { await loadAll() }
     }
 
     // MARK: - 备份目标
@@ -172,10 +150,10 @@ struct StorageView: View {
                          subtitle: serverSubtitle,
                          symbol: "externaldrive.fill"),
             TargetOption(value: "pc", title: "Windows 电脑",
-                         subtitle: "容量大 · 电脑确认后删服务器中转",
+                         subtitle: "容量大 · 电脑确认后服务器中转自动删除",
                          symbol: "desktopcomputer"),
             TargetOption(value: "both", title: "双份",
-                         subtitle: "服务器和电脑各留一份",
+                         subtitle: "服务器副本保留 · 电脑也留一份",
                          symbol: "square.on.square"),
         ]
     }
@@ -197,7 +175,7 @@ struct StorageView: View {
             VStack(spacing: 0) {
                 ForEach(Array(targetOptions.enumerated()),
                         id: \.element.value) { index, option in
-                    if index > 0 { YangRowDivider(inset: 42) }
+                    if index > 0 { YangRowDivider(inset: 52) }
                     Button {
                         YangAPI.haptic()
                         save(target: option.value)
@@ -227,7 +205,15 @@ struct StorageView: View {
                                                 .opacity(0.45))
                             }
                         }
-                        .padding(.vertical, 10)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 11)
+                        .background(
+                            target == option.value
+                                ? YangTheme.accent.opacity(0.10)
+                                : Color.clear,
+                            in: RoundedRectangle(
+                                cornerRadius: 16,
+                                style: .continuous))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -326,7 +312,7 @@ struct StorageView: View {
                         Label("可局域网直连", systemImage: "wifi")
                     }
                 }
-                .font(.caption)
+                .font(.caption.weight(.medium))
                 .foregroundStyle(YangTheme.secondary)
                 if let lastSeen = status?.lastSeen,
                    status?.online != true {
@@ -392,7 +378,8 @@ struct StorageView: View {
                         .foregroundStyle(YangTheme.secondary)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 36)
+                .padding(.vertical, 28)
+                .glassCard(radius: YangLayout.radiusCard)
             } else {
                 ForEach(Array(sections.enumerated()),
                         id: \.offset) { _, section in
@@ -404,11 +391,11 @@ struct StorageView: View {
                                 .padding(.leading, 4)
                         }
                         LazyVGrid(
-                            columns: Array(
-                                repeating: GridItem(.flexible(),
-                                                    spacing: 3),
-                                count: 3),
-                            spacing: 3) {
+                            columns: [GridItem(
+                                .adaptive(minimum: 92,
+                                          maximum: 140),
+                                spacing: 6)],
+                            spacing: 6) {
                             ForEach(section.items) { item in
                                 StorageCell(item: item)
                                     .onTapGesture {
@@ -646,55 +633,6 @@ struct StorageView: View {
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "M月d日 HH:mm"
         return formatter.string(from: date)
-    }
-}
-
-/// Small entry row shared by 相册 (card) and 网盘 (capsule):
-/// one entry per function, same words everywhere.
-struct StorageEntryRow: View {
-    var compact = false
-    var action: () -> Void
-
-    var body: some View {
-        Button {
-            YangAPI.haptic()
-            action()
-        } label: {
-            HStack(spacing: 12) {
-                StorageRowIcon(symbol: "externaldrive.fill")
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(compact ? "备份存储" : "电脑备份")
-                        .foregroundStyle(YangTheme.text)
-                    if !compact {
-                        Text("备份目标 · 电脑里的照片")
-                            .font(.caption)
-                            .foregroundStyle(YangTheme.secondary)
-                    }
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(YangTheme.secondary.opacity(0.7))
-            }
-            .padding(.horizontal, compact ? 14 : 16)
-            .padding(.vertical, compact ? 9 : 13)
-            .contentShape(Rectangle())
-            .modifier(StorageEntrySurface(compact: compact))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("备份存储")
-    }
-}
-
-private struct StorageEntrySurface: ViewModifier {
-    var compact: Bool
-    func body(content: Content) -> some View {
-        if compact {
-            content.glassCapsule()
-        } else {
-            content.glassCard(radius: YangLayout.radiusCard,
-                              interactive: true)
-        }
     }
 }
 
@@ -1040,7 +978,7 @@ private struct StorageCell: View {
             }
         }
         .aspectRatio(1, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 8,
+        .clipShape(RoundedRectangle(cornerRadius: 12,
                                     style: .continuous))
         .contentShape(Rectangle())
         .task(id: item.id) {

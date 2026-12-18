@@ -400,7 +400,7 @@ struct PhotoBackupView: View {
     @State private var confirmClear = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("相册备份")
@@ -452,8 +452,8 @@ struct PhotoBackupView: View {
                 Button(role: .destructive) {
                     confirmClear = true
                 } label: {
-                    Text("清除已备份照片（\(manager.backed) 张）")
-                        .font(.subheadline)
+                    Text("清除已备份（\(manager.backed)）")
+                        .font(.footnote)
                         .foregroundStyle(.red)
                 }
             }
@@ -475,7 +475,7 @@ struct PhotoBackupView: View {
                 .foregroundStyle(YangTheme.accent)
             }
         }
-        .padding(16)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassCard(radius: YangLayout.radiusCard)
         .task {
@@ -504,6 +504,9 @@ struct PhotoBackupView: View {
                 ? "未开启" : manager.statusText
         }
         var text = "共 \(manager.total) 张 · 已备份 \(manager.backed) 张"
+        if manager.serverIOS > 0 {
+            text += " · 云端 \(manager.serverIOS) 项"
+        }
         if manager.authStatus == .limited {
             text += " · 部分允许"
         }
@@ -566,6 +569,7 @@ private struct BackedThumb: View {
     var asset: PHAsset
     @State private var image: UIImage?
     var body: some View {
+        Color.clear.aspectRatio(1, contentMode: .fit).overlay {
         ZStack {
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
@@ -576,7 +580,7 @@ private struct BackedThumb: View {
                        alignment: .bottomLeading)
                 .padding(4)
         }
-        .aspectRatio(1, contentMode: .fit)
+        }
         .clipShape(RoundedRectangle(
             cornerRadius: 12, style: .continuous))
         .task(id: asset.localIdentifier) {

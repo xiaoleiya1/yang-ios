@@ -436,7 +436,7 @@ extension View {
     func yangPageColumn() -> some View {
         padding(.horizontal, YangLayout.margin)
             .padding(.bottom, 32)
-            .frame(maxWidth: 640)
+            .frame(maxWidth: 900)
             .frame(maxWidth: .infinity)
     }
 }
