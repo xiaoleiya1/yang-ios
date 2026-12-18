@@ -562,7 +562,6 @@ struct DriveView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                }
                   }
                   .padding(.horizontal, 16)
                   .padding(.vertical, 11)
