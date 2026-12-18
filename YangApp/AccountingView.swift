@@ -389,6 +389,13 @@ struct AccountingView: View {
                 "花得明白，比花得少更重要。"][day % 3]
     }
 
+    private var quoteSubText: String {
+        let days = Set(monthEntries.map {
+            Calendar.current.startOfDay(for: $0.date)
+        }).count
+        return "本月已记 \(days) 天 · 共 \(monthEntries.count) 笔"
+    }
+
     private var quoteCard: some View {
         HStack(spacing: 12) {
             YangMark(size: 34)
@@ -396,9 +403,7 @@ struct AccountingView: View {
                 Text(quoteText)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(YangTheme.text)
-                Text("本月已记 \(Set(monthEntries.map {
-                        Calendar.current.startOfDay(for: $0.date)
-                     }).count) 天 · 共 \(monthEntries.count) 笔")
+                Text(quoteSubText)
                     .font(.caption)
                     .foregroundStyle(YangTheme.secondary)
             }
