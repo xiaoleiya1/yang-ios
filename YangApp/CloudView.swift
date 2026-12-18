@@ -57,16 +57,19 @@ struct CloudView: View {
     /// the pale accent wash + semibold label (never a dark
     /// capsule hiding text), matching the home capsules.
     private var segment: some View {
-        YangGlassContainer(spacing: 6) {
-            HStack(spacing: 6) {
-                segmentButton(.album, "相册",
-                              "photo.on.rectangle.angled")
-                segmentButton(.files, "文件",
-                              "folder.fill")
-            }
-            .padding(5)
-            .glassCard(radius: 22)
+        // Plain material capsule, no glassEffect container:
+        // the iOS 26 glass layer over the whole segment was
+        // swallowing the buttons' taps (2026-12-18).
+        HStack(spacing: 6) {
+            segmentButton(.album, "相册",
+                          "photo.on.rectangle.angled")
+            segmentButton(.files, "文件",
+                          "folder.fill")
         }
+        .padding(5)
+        .background(.ultraThinMaterial,
+                    in: RoundedRectangle(cornerRadius: 22,
+                                         style: .continuous))
     }
 
     private func segmentButton(_ value: CloudTab, _ title: String,
@@ -86,15 +89,15 @@ struct CloudView: View {
             }
             .foregroundStyle(selected ? YangTheme.text
                                       : YangTheme.secondary)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .padding(.vertical, 4)
             .background {
                 if selected {
                     Capsule(style: .continuous)
                         .fill(YangTheme.accent.opacity(0.18))
                 }
             }
-            .contentShape(Capsule(style: .continuous))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)

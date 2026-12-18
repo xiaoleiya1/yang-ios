@@ -53,6 +53,8 @@ struct HonorView: View {
     @FocusState private var searchFocused: Bool
     @State private var pendingDelete: PendingDelete?
     @State private var syncQueued = false
+    /// Book reading: sections expanded to full text inline.
+    @State private var expandedEntries: Set<String> = []
 
     private enum Tab: String, CaseIterable {
         case catalog = "知识库"
@@ -366,6 +368,7 @@ struct HonorView: View {
 
     @ViewBuilder
     private var catalogHome: some View {
+        bookHeader
         if !favoriteEntries.isEmpty {
             pinnedSection("收藏", icon: "star.fill",
                           entries: favoriteEntries,
@@ -409,8 +412,9 @@ struct HonorView: View {
                 .scrollIndicators(.hidden)
             }
         }
-        ForEach(catalogGroups, id: \.name) { group in
-            groupSection(group)
+        ForEach(Array(catalogGroups.enumerated()),
+                id: \.element.name) { index, group in
+            groupSection(group, chapter: index + 1)
         }
         Text([catalogNote,
               catalogUpdated.isEmpty
@@ -420,6 +424,50 @@ struct HonorView: View {
             .font(.footnote)
             .foregroundStyle(YangTheme.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Book cover + table of contents header (2026-12-18):
+    /// the catalog reads like a book -- chapters, sections,
+    /// continue-reading -- not a list of separate cards.
+    private var bookHeader: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: "book.closed.fill")
+                    .font(.title3)
+                    .foregroundStyle(YangTheme.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("荣耀知识库")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(YangTheme.text)
+                    Text("\(categories.count) 类 · \(categories.reduce(0) { $0 + $1.items }) 条 · 目录")
+                        .font(.footnote)
+                        .foregroundStyle(YangTheme.secondary)
+                }
+                Spacer()
+            }
+            if let last = recentEntries.first {
+                Button {
+                    detailEntry = last
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bookmark.fill")
+                            .font(.caption)
+                        Text("继续阅读：\(last.title)")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(YangTheme.accent)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(YangLayout.cardHorizontal)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(radius: YangLayout.radiusCard)
     }
 
     private func pinnedSection(_ title: String, icon: String,
@@ -495,7 +543,8 @@ struct HonorView: View {
         return groups
     }
 
-    private func groupSection(_ group: CatalogGroup) -> some View {
+    private func groupSection(_ group: CatalogGroup,
+                              chapter: Int) -> some View {
         let collapsed = collapsedGroups.contains(group.name)
         return VStack(alignment: .leading, spacing: 10) {
             Button {
@@ -512,7 +561,7 @@ struct HonorView: View {
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(YangTheme.accent)
                         .frame(width: 22)
-                    Text(group.name)
+                    Text("第\(chapter)章 · \(group.name)")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(YangTheme.text)
                     Text("\(group.categories.count) 类 · \(group.total) 条")
@@ -538,7 +587,15 @@ struct HonorView: View {
                                 Text(category.name)
                                     .font(.subheadline)
                                     .foregroundStyle(YangTheme.text)
-                                Spacer()
+                                Text(String(repeating: "·",
+                                            count: 40))
+                                    .font(.caption)
+                                    .foregroundStyle(
+                                        YangTheme.secondary
+                                            .opacity(0.5))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity)
+                                    .clipped()
                                 Text("\(category.items)")
                                     .font(.footnote)
                                     .foregroundStyle(
@@ -689,24 +746,13 @@ struct HonorView: View {
         if entries.isEmpty {
             emptyText(isSearching ? "没有搜到相关条目"
                                   : "这里还没有条目")
-        } else if isSearching || selectedFilter != nil
-                    || categoryID == "fav"
+        } else if isSearching {
+            searchPreview
+        } else if categoryID == "fav"
                     || categoryID == "recent" {
-            entryRows(entries,
-                      showCategory: isSearching
-                          || categoryID == "fav"
-                          || categoryID == "recent")
+            entryRows(entries, showCategory: true)
         } else {
-            // 按系列分组, 系列内保持库内顺序
-            let groups = seriesGroups(entries)
-            ForEach(groups, id: \.name) { group in
-                VStack(alignment: .leading, spacing: 8) {
-                    if groups.count > 1 {
-                        YangSectionTitle(group.name)
-                    }
-                    entryRows(group.entries, showCategory: false)
-                }
-            }
+            readingView
         }
         if entries.count < totalEntries {
             Button("加载更多（\(entries.count)/\(totalEntries)）") {
@@ -717,6 +763,116 @@ struct HonorView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
             .buttonStyle(.plain)
+        }
+    }
+
+    /// Category = one chapter read continuously: sections
+    /// flow in a single page (title + body), expand inline,
+    /// no per-entry cards (2026-12-18).
+    private var readingView: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(entries.enumerated()),
+                    id: \.element.id) { index, entry in
+                readingSection(entry)
+                    .onAppear {
+                        if entry.id == entries.last?.id {
+                            loadMore()
+                        }
+                    }
+                if index < entries.count - 1 {
+                    YangRowDivider()
+                        .padding(.vertical, 14)
+                }
+            }
+        }
+        .padding(YangLayout.cardHorizontal)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(radius: YangLayout.radiusCard)
+    }
+
+    private func readingSection(_ entry: HonorSummary)
+        -> some View {
+        let body = db?.item(id: entry.id)?.body ?? entry.excerpt
+        let expanded = expandedEntries.contains(entry.id)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(entry.title)
+                    .font(.headline)
+                    .foregroundStyle(YangTheme.text)
+                if prefs.favorites.contains(entry.id) {
+                    Image(systemName: "star.fill")
+                        .font(.caption2)
+                        .foregroundStyle(YangTheme.accent)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    toggleFavorite(entry.id)
+                } label: {
+                    Image(systemName: prefs.favorites
+                        .contains(entry.id)
+                        ? "star.fill" : "star")
+                        .font(.footnote)
+                        .foregroundStyle(YangTheme.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("收藏")
+            }
+            let meta = metaText(entry, showCategory: false)
+            if !meta.isEmpty {
+                Text(meta)
+                    .font(.caption)
+                    .foregroundStyle(YangTheme.accent)
+            }
+            Text(body)
+                .font(.subheadline)
+                .foregroundStyle(YangTheme.text.opacity(0.88))
+                .lineSpacing(4)
+                .lineLimit(expanded ? nil : 6)
+                .textSelection(.enabled)
+            HStack(spacing: 16) {
+                if body.count > 220 {
+                    Button(expanded ? "收起" : "展开全文") {
+                        if expanded {
+                            expandedEntries.remove(entry.id)
+                        } else {
+                            expandedEntries.insert(entry.id)
+                        }
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(YangTheme.accent)
+                    .buttonStyle(.plain)
+                }
+                Button("详情") {
+                    prefs.recents.removeAll { $0 == entry.id }
+                    prefs.recents.insert(entry.id, at: 0)
+                    prefs.recents = Array(
+                        prefs.recents.prefix(50))
+                    prefs.save()
+                    detailEntry = entry
+                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(YangTheme.secondary)
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Search preview grouped by category: one block per
+    /// category, title + two-line excerpt, tap for detail.
+    private var searchPreview: some View {
+        let groups = Dictionary(grouping: entries,
+                                by: \.categoryName)
+        return VStack(alignment: .leading,
+                      spacing: YangLayout.sectionGap) {
+            ForEach(groups.keys.sorted(), id: \.self) { name in
+                VStack(alignment: .leading, spacing: 8) {
+                    YangSectionTitle(
+                        "\(name) · \(groups[name]?.count ?? 0) 条")
+                    entryRows(groups[name] ?? [],
+                              showCategory: false)
+                }
+            }
         }
     }
 
@@ -786,7 +942,7 @@ struct HonorView: View {
                         Text(entry.excerpt)
                             .font(.footnote)
                             .foregroundStyle(YangTheme.secondary)
-                            .lineLimit(1)
+                            .lineLimit(2)
                     }
                 }
                 Spacer(minLength: 4)

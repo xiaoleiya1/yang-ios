@@ -10,6 +10,15 @@ import UIKit
 /// native, no web admin. One remote picture only: the stream
 /// switch lives on the device card (off = no traffic) and in
 /// the viewer's side capsule, alongside unlock (2026-12-15).
+/// Bark tap on a forwarded Android notification:
+/// yang://remote?nid=<id>&pkg=<package> lands here; the
+/// remote page auto-connects the Android picture while the
+/// phone replays the original notification tap (2026-12-18).
+enum PendingRemoteNotification {
+    static var nid: String?
+    static var pkg: String?
+}
+
 struct RemoteView: View {
     var onBack: () -> Void
 
@@ -83,6 +92,13 @@ struct RemoteView: View {
         .background(YangBackground())
         .toastOverlay(toast)
         .onAppear { LANManager.shared.startBrowsing() }
+        .onChange(of: session.devices) { _ in
+            openPendingNotification()
+        }
+        .task { openPendingNotification() }
+        .onChange(of: unlocked) { _ in
+            openPendingNotification()
+        }
         .task {
             guard unlocked == nil else { return }
             let ok = await YangAPI.ensureSession()
@@ -133,6 +149,37 @@ struct RemoteView: View {
             }
         } message: { device in
             Text("\(device.name) · \(device.host)，不走服务器。输入被控端访问密码，没有设置则直接连接。")
+        }
+    }
+
+    /// Notification tap landing: connect the Android
+    /// picture and ask the phone to replay the original
+    /// notification's tap so it jumps into the app/chat.
+    private func openPendingNotification() {
+        guard unlocked == true,
+              let nid = PendingRemoteNotification.nid else { return }
+        if session.connected == nil,
+           session.connectingName == nil {
+            guard let android = session.devices.first(
+                where: { $0.kind == "android" }) else { return }
+            if let lanDevice = lanMatch(for: android) {
+                session.connectLANAndroid(lanDevice)
+            } else {
+                session.connect(to: android)
+            }
+        }
+        PendingRemoteNotification.nid = nil
+        let pkg = PendingRemoteNotification.pkg ?? ""
+        PendingRemoteNotification.pkg = nil
+        Task {
+            do {
+                _ = try await AgentControl.send(
+                    ["type": "notification_tap", "nid": nid,
+                     "package": pkg], wait: 15)
+            } catch {
+                toast.show("安卓跳转失败："
+                           + YangAPI.friendly(error))
+            }
         }
     }
 
@@ -583,9 +630,18 @@ private struct RemoteViewer: View {
 
     var body: some View {
         ZStack {
-            screen
+            // Picture hard left; the leftover right strip is
+            // the Android control rail (status / back / home /
+            // recents / unlock / keyboard / zoom / disconnect)
+            // instead of dead black bar (2026-12-18).
+            HStack(spacing: 8) {
+                screen
+                if connectingIsAndroid {
+                    androidRail.frame(width: 64)
+                }
+            }
             VStack(spacing: 0) {
-                if !isAndroid { topCapsule }
+                if !connectingIsAndroid { topCapsule }
                 Spacer(minLength: 0)
                 if showKeyboard {
                     keyboardPanel
@@ -593,7 +649,9 @@ private struct RemoteViewer: View {
             }
             .padding(.top, 6)
             .zIndex(2)
-            sideChrome.zIndex(3)
+            if !connectingIsAndroid {
+                sideChrome.zIndex(3)
+            }
         }
         // Not fullscreen (2026-12-18): the picture stays
         // inside the safe area so it never covers the
@@ -1016,6 +1074,89 @@ private struct RemoteViewer: View {
         }
     }
 
+    // MARK: - Android right rail
+
+    private var androidRail: some View {
+        VStack(spacing: 8) {
+            VStack(spacing: 3) {
+                Circle()
+                    .fill(session.frame == nil
+                          ? Color.orange : Color.green)
+                    .frame(width: 8, height: 8)
+                Text(session.frame == nil ? "连接中" : "在线")
+                    .font(.caption2.weight(.semibold))
+                if !session.statsText.isEmpty {
+                    Text(session.statsText)
+                        .font(.system(size: 9))
+                        .foregroundStyle(remoteInk.opacity(0.55))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                }
+            }
+            .foregroundStyle(remoteInk)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background(remoteGlass(RoundedRectangle(
+                cornerRadius: 16, style: .continuous)))
+            if viewOnly {
+                railButton("wrench.and.screwdriver", "配对") {
+                    showADBGuide = true
+                }
+            } else {
+                railButton("chevron.left", "返回") {
+                    session.global("back")
+                }
+                railButton("house", "主页") {
+                    session.global("home")
+                }
+                railButton("square", "最近") {
+                    session.global("recents")
+                }
+                railButton("lock.open", "解锁") { unlockAndroid() }
+                railButton(showKeyboard
+                           ? "keyboard.chevron.compact.down"
+                           : "keyboard", "键盘") {
+                    showKeyboard.toggle()
+                    focusKeyboardSoon()
+                }
+            }
+            railButton(zoomScale > 1.01
+                       ? "magnifyingglass.circle.fill"
+                       : "magnifyingglass", "放大") { toggleZoom() }
+            Spacer(minLength: 0)
+            railButton("xmark", "断开", tint: .red) {
+                showKeyboard = false
+                keyboardFocused = false
+                session.disconnectViewer()
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func railButton(_ symbol: String, _ title: String,
+                            tint: Color? = nil,
+                            action: @escaping () -> Void)
+        -> some View {
+        Button {
+            YangAPI.haptic()
+            action()
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: symbol)
+                    .font(.system(size: 17, weight: .semibold))
+                Text(title).font(.caption2.weight(.medium))
+            }
+            .foregroundStyle(tint == nil ? remoteInk : Color.red)
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .background(remoteGlass(RoundedRectangle(
+                cornerRadius: 16, style: .continuous)))
+            .contentShape(RoundedRectangle(
+                cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+
     // MARK: - Fullscreen side chrome
 
     /// Nothing over the picture but the capsules and a slim
@@ -1291,7 +1432,7 @@ private struct RemoteViewer: View {
                         size.height / imageSize.height)
         let fitted = CGSize(width: imageSize.width * scale,
                             height: imageSize.height * scale)
-        return CGRect(x: (size.width - fitted.width) / 2,
+        return CGRect(x: 0,
                       y: (size.height - fitted.height) / 2,
                       width: fitted.width, height: fitted.height)
     }

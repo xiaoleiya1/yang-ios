@@ -165,7 +165,15 @@ struct ContentView: View {
                 route = .home
                 NotificationCenter.default.post(
                     name: .yangHomeCard, object: url.host)
-            case "remote": route = .remote
+            case "remote":
+                let query = URLComponents(url: url,
+                    resolvingAgainstBaseURL: false)?
+                    .queryItems ?? []
+                PendingRemoteNotification.nid = query.first(
+                    where: { $0.name == "nid" })?.value
+                PendingRemoteNotification.pkg = query.first(
+                    where: { $0.name == "pkg" })?.value
+                route = .remote
             case "drive", "files": route = .cloud(.files)
             case "album": route = .cloud(.album)
             case "cloud": route = .cloud(

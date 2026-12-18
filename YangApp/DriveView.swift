@@ -253,13 +253,11 @@ struct DriveView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if embedded {
+            if embedded && trash {
                 HStack(spacing: 8) {
-                    if trash {
-                        Label("回收站", systemImage: "trash")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(YangTheme.text)
-                    }
+                    Label("回收站", systemImage: "trash")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(YangTheme.text)
                     Spacer(minLength: 0)
                     headerButtons
                 }
@@ -267,7 +265,7 @@ struct DriveView: View {
                 .padding(.bottom, 10)
                 .frame(maxWidth: 900)
                 .frame(maxWidth: .infinity)
-            } else {
+            } else if !embedded {
                 NativePageHeader(
                     title: trash ? "回收站" : "网盘",
                     onBack: onBack) {
@@ -534,7 +532,10 @@ struct DriveView: View {
     private var content: some View {
         VStack(spacing: 0) {
             if !trash {
+                // One row (2026-12-18): search on the left,
+                // upload / layout / sort buttons on the right.
                 HStack(spacing: 8) {
+                  HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(YangTheme.secondary)
                     TextField("搜索文件", text: $search)
@@ -562,11 +563,16 @@ struct DriveView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 11)
-                .glassCapsule(interactive: false)
+                  }
+                  .padding(.horizontal, 16)
+                  .padding(.vertical, 11)
+                  .glassCapsule(interactive: false)
+                  if embedded { headerButtons }
+                }
                 .padding(.horizontal, YangLayout.margin)
                 .padding(.bottom, 12)
+                .frame(maxWidth: 900)
+                .frame(maxWidth: .infinity)
             }
 
             if !trash && search.isEmpty && crumbs.count > 1 {
