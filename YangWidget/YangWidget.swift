@@ -442,11 +442,9 @@ struct YangWidget: Widget {
 @main
 struct YangWidgetBundle: WidgetBundle {
     var body: some Widget {
-        YangWidget()        // 通知
-        YangClockWidget()   // 时钟 / 问候
-        YangWeatherWidget() // 天气
-        YangSunsetWidget()  // 日落
-        YangServerWidget()  // 服务器
+        YangGreetingWidget() // 时间天气卡
+        YangWidget()         // 通知卡
+        YangServerWidget()   // 服务器卡
         YangLiveActivity()
     }
 }

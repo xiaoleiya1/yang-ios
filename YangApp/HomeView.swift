@@ -34,7 +34,7 @@ struct HomeView: View {
     @State private var dragIsHorizontal: Bool?
     @State private var isPaging = false
     /// Transient card name shown under the card while swiping.
-    /// Card a widget tap asked for; weather/sunset may not exist
+    /// Card a widget tap asked for; weather may not exist
     /// until location data lands, so keep it pending and retry.
     @State private var pendingCard: String?
     @State private var pendingCardAt = Date.distantPast
@@ -57,12 +57,11 @@ struct HomeView: View {
 
     private enum Card: String, CaseIterable, Identifiable {
         var id: String { rawValue }
-        case greeting, notifications, sunset, server
+        case greeting, notifications, server
         var label: String {
             switch self {
             case .greeting: return "时间天气"
             case .notifications: return "通知"
-            case .sunset: return "日落"
             case .server: return "服务器"
             }
         }
@@ -80,13 +79,11 @@ struct HomeView: View {
                 return store.cardEnabled("greeting")
             case .notifications:
                 return store.cardEnabled("notifications")
-            case .sunset:
-                return store.cardEnabled("sunset") && store.sunTimes != nil
             case .server:
                 return store.cardEnabled("server")
             }
         }
-        // Never an empty pager (all off / no sunset data).
+        // Never an empty pager (all off).
         return visible.isEmpty ? [.greeting] : visible
     }
 
@@ -177,7 +174,7 @@ struct HomeView: View {
         }
         guard let pendingCard,
               let index = cards.firstIndex(where: {
-                  $0.rawValue == (pendingCard == "weather"
+                  $0.rawValue == (pendingCard == "weather" || pendingCard == "sunset"
                       ? "greeting" : pendingCard)
               }) else { return }
         currentCard = index
@@ -238,9 +235,6 @@ struct HomeView: View {
             return parts.joined(separator: " · ")
         case .notifications:
             return "通知记录"
-        case .sunset:
-            guard let sunset = store.sunTimes?.sunset else { return "日落" }
-            return "日落 \(Self.timeText(sunset))"
         case .server:
             return store.reminders.first { $0.scene == "server" }?.text
                 ?? (store.serverOnline == nil ? "服务器"
@@ -424,7 +418,6 @@ struct HomeView: View {
         switch card {
         case .greeting: greetingCard
         case .notifications: notificationsCard
-        case .sunset: sunsetCard
         case .server: serverCard
         }
         }
@@ -542,96 +535,6 @@ struct HomeView: View {
         }
         .contentShape(RoundedRectangle(cornerRadius: YangLayout.radiusHero))
         .onTapGesture { onOpenNotifications() }
-    }
-
-    private var sunsetCard: some View {
-        cardShell(interactive: true) {
-            TimelineView(.periodic(from: .now, by: 30)) { context in
-                let times = store.sunTimes
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(times.map { Self.timeText($0.sunset) }
-                             ?? "--:--")
-                            .font(.system(size: 46, weight: .semibold,
-                                          design: .rounded))
-                            .foregroundStyle(YangTheme.text)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        Text(sunsetCountdown(times, now: context.date))
-                            .font(.footnote)
-                            .foregroundStyle(YangTheme.secondary)
-                            .lineLimit(2)
-                    }
-                    Spacer(minLength: 0)
-                    sunsetArc(times, now: context.date)
-                        .frame(width: 132, height: 100)
-                }
-                .frame(maxHeight: .infinity)
-            }
-        }
-    }
-
-    private func sunsetCountdown(
-        _ times: (sunrise: Date, sunset: Date)?, now: Date) -> String {
-        guard let times else { return "日落" }
-        let minutes = Int((times.sunset.timeIntervalSince(now) / 60)
-            .rounded())
-        if minutes <= 0 { return "日落 · 就是现在" }
-        if minutes >= 60 {
-            return "日落 · 还有 \(minutes / 60) 小时 \(minutes % 60) 分"
-        }
-        return "日落 · 还有 \(minutes) 分"
-    }
-
-    private func sunsetArc(
-        _ times: (sunrise: Date, sunset: Date)?, now: Date) -> some View {
-        GeometryReader { geo in
-            let width = geo.size.width
-            let height = geo.size.height
-            let radius = min(width / 2 - 16, height - 24)
-            let center = CGPoint(x: width / 2, y: height - 8)
-            let progress: Double = {
-                guard let times else { return 0.5 }
-                let total = times.sunset.timeIntervalSince(times.sunrise)
-                guard total > 0 else { return 0.5 }
-                return min(1, max(0,
-                    now.timeIntervalSince(times.sunrise) / total))
-            }()
-            let angle = Double.pi * (1 - progress)
-            let sun = CGPoint(x: center.x + radius * cos(angle),
-                              y: center.y - radius * sin(angle))
-            ZStack {
-                Path { path in
-                    path.addArc(center: center, radius: radius,
-                                startAngle: .degrees(180),
-                                endAngle: .degrees(0), clockwise: true)
-                }
-                .stroke(YangTheme.secondary.opacity(0.4),
-                        style: StrokeStyle(lineWidth: 1.5,
-                                           dash: [2, 6]))
-                Path { path in
-                    // SwiftUI angles run clockwise with y down:
-                    // 180 = left, -90 = top, 0 = right.
-                    path.addArc(center: center, radius: radius,
-                                startAngle: .degrees(180),
-                                endAngle: .degrees(180 * progress - 180),
-                                clockwise: true)
-                }
-                .stroke(YangTheme.accent,
-                        style: StrokeStyle(lineWidth: 2.5,
-                                           lineCap: .round))
-                Rectangle()
-                    .fill(YangTheme.secondary.opacity(0.3))
-                    .frame(height: 1)
-                    .position(x: center.x, y: center.y)
-                Circle()
-                    .fill(YangTheme.warm)
-                    .overlay(Circle().stroke(
-                        YangTheme.accent.opacity(0.6), lineWidth: 1))
-                    .frame(width: 18, height: 18)
-                    .position(sun)
-            }
-        }
     }
 
     private var serverCard: some View {
@@ -781,20 +684,6 @@ struct HomeView: View {
                     if let times = store.sunTimes {
                         detailRow("sunrise.fill", "日出", Self.timeText(times.sunrise))
                         detailRow("sunset.fill", "日落", Self.timeText(times.sunset))
-                    }
-                case .sunset:
-                    if let times = store.sunTimes {
-                        Text(Self.timeText(times.sunset))
-                            .font(.system(size: 64, weight: .semibold, design: .rounded))
-                            .foregroundStyle(YangTheme.text)
-                        Text(sunsetCountdown(times, now: Date()))
-                            .foregroundStyle(YangTheme.secondary)
-                        sunsetArc(times, now: Date())
-                            .frame(height: 220)
-                            .padding(18).glassCard(radius: YangLayout.radiusCard)
-                        detailRow("sunrise.fill", "日出", Self.timeText(times.sunrise))
-                        detailRow("location.fill", "位置",
-                                  districtText.isEmpty ? store.place : districtText)
                     }
                 case .server:
                     detailRow("server.rack", store.serverOnline == true ? "服务器在线" : "服务器离线",

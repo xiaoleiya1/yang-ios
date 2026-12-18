@@ -225,7 +225,7 @@ final class HomeStore: ObservableObject {
     /// and nav tiles per row (2–4). Server settings are
     /// the truth; defaults match the old fixed layout.
     static let homeCardKeys = ["greeting", "notifications",
-                               "sunset", "server"]
+                               "server"]
     @Published var cardsOrder: [String] = HomeStore.homeCardKeys
     @Published var navColumns: Int = 2
     private var lastHomeLayoutChangeAt = Date.distantPast
@@ -791,9 +791,9 @@ final class HomeStore: ObservableObject {
                 return
             }
             WidgetCenter.shared.reloadTimelines(
-                ofKind: "YangWeatherWidget")
+                ofKind: "YangGreetingWidget")
             WidgetCenter.shared.reloadTimelines(
-                ofKind: "YangSunsetWidget")
+                ofKind: "YangServerWidget")
         }
     }
 

@@ -794,3 +794,96 @@ struct ServerView: View {
         }
     }
 }
+
+// MARK: - 时间天气 (home greeting card widget)
+
+struct GreetingEntry: TimelineEntry {
+    let date: Date
+    var place: String = ""
+    var temp: Double?
+    var code: Int?
+}
+
+struct GreetingProvider: TimelineProvider {
+    func placeholder(in context: Context) -> GreetingEntry {
+        GreetingEntry(date: Date(), place: "上海", temp: 18, code: 1)
+    }
+    func getSnapshot(in context: Context,
+                     completion: @escaping (GreetingEntry) -> Void) {
+        if context.isPreview { completion(placeholder(in: context)); return }
+        Task { completion(await fetch()) }
+    }
+    func getTimeline(in context: Context,
+                     completion: @escaping (Timeline<GreetingEntry>) -> Void) {
+        Task {
+            let entry = await fetch()
+            completion(Timeline(entries: [entry],
+                policy: .after(Date().addingTimeInterval(30 * 60))))
+        }
+    }
+    private func fetch() async -> GreetingEntry {
+        guard let loc = await WidgetLocation.loadWithFallback() else {
+            return GreetingEntry(date: Date())
+        }
+        var entry = GreetingEntry(date: Date(), place: loc.place,
+                                  temp: loc.temp, code: loc.code)
+        let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(loc.lat)&longitude=\(loc.lng)&current=temperature_2m,weather_code&timezone=auto")!
+        var req = URLRequest(url: url); req.timeoutInterval = 10
+        if let (data, resp) = try? await URLSession.shared.data(for: req),
+           (resp as? HTTPURLResponse)?.statusCode == 200,
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let cur = obj["current"] as? [String: Any] {
+            entry.temp = cur["temperature_2m"] as? Double
+            entry.code = cur["weather_code"] as? Int
+        }
+        return entry
+    }
+}
+
+struct YangGreetingWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "YangGreetingWidget",
+                            provider: GreetingProvider()) { entry in
+            GreetingWidgetView(entry: entry)
+        }
+        .configurationDisplayName("YANG 时间天气")
+        .description("首页时间天气卡：问候、时间、日期与天气")
+        .supportedFamilies([.systemSmall, .systemMedium,
+                            .accessoryRectangular])
+    }
+}
+
+struct GreetingWidgetView: View {
+    var entry: GreetingEntry
+    @Environment(\.widgetFamily) private var family
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            WidgetHeader(title: greetingText(entry.date),
+                         symbol: "clock.fill")
+            Spacer(minLength: 0)
+            Text(entry.date, style: .time)
+                .font(.system(size: family == .systemMedium ? 44 : 34,
+                              weight: .semibold, design: .rounded))
+                .foregroundStyle(YangTheme.text)
+                .minimumScaleFactor(0.6).lineLimit(1)
+            HStack(spacing: 6) {
+                Text(entry.date.formatted(.dateTime.month().day().weekday(.wide)))
+                if let temp = entry.temp {
+                    if let code = entry.code {
+                        Image(systemName: weatherSymbol(code))
+                        Text("\(Int(temp.rounded()))° \(weatherWord(code))")
+                    } else {
+                        Text("\(Int(temp.rounded()))°")
+                    }
+                }
+                if !entry.place.isEmpty { Text(entry.place).lineLimit(1) }
+            }
+            .font(.system(size: 13))
+            .foregroundStyle(YangTheme.secondary)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .widgetURL(URL(string: "yang://greeting")!)
+        .widgetBackground()
+    }
+}

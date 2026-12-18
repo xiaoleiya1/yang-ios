@@ -155,7 +155,7 @@ struct ContentView: View {
             case "notifications":
                 route = .notifications
                 store.fetchHistory()
-            case "weather", "sunset", "server":
+            case "weather", "sunset", "server", "greeting":
                 route = .home
                 NotificationCenter.default.post(
                     name: .yangHomeCard, object: url.host)
