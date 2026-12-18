@@ -207,29 +207,36 @@ extension View {
 /// Liquid Glass needs something behind it to refract; keep this
 /// behind every screen instead of a flat background color.
 struct YangBackground: View {
+    // 5.2 perf: the aurora blobs used to be three huge
+    // `.blur(radius: 70-80)` circles behind every screen —
+    // a full-screen offscreen blur pass re-rendered on
+    // every scroll frame and page transition, under every
+    // glass card. Radial gradients paint the same soft
+    // wash for a fraction of the GPU cost.
     var body: some View {
         ZStack {
             LinearGradient(
                 colors: [YangTheme.background, YangTheme.backgroundMid,
                          YangTheme.backgroundEnd],
                 startPoint: .topLeading, endPoint: .bottomTrailing)
-            Circle()
-                .fill(YangTheme.auroraSky)
-                .frame(width: 340, height: 340)
-                .blur(radius: 70)
+            blob(YangTheme.auroraSky, size: 620)
                 .offset(x: -120, y: -260)
-            Circle()
-                .fill(YangTheme.aurora.opacity(0.55))
-                .frame(width: 300, height: 300)
-                .blur(radius: 80)
+            blob(YangTheme.aurora.opacity(0.55), size: 560)
                 .offset(x: 140, y: 240)
-            Circle()
-                .fill(YangTheme.auroraWarm.opacity(0.7))
-                .frame(width: 260, height: 260)
-                .blur(radius: 80)
+            blob(YangTheme.auroraWarm.opacity(0.7), size: 500)
                 .offset(x: -150, y: 320)
         }
         .ignoresSafeArea()
+    }
+
+    private func blob(_ color: Color, size: CGFloat) -> some View {
+        Circle()
+            .fill(RadialGradient(
+                colors: [color, color.opacity(0)],
+                center: .center,
+                startRadius: 0,
+                endRadius: size / 2))
+            .frame(width: size, height: size)
     }
 }
 
@@ -502,6 +509,12 @@ struct WeatherFX: View {
     var code: Int?
     var animated = true
 
+    /// Reduce Motion / Low Power: static snapshot only.
+    private static var motionAllowed: Bool {
+        !UIAccessibility.isReduceMotionEnabled
+            && !ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
+
     private var kind: String {
         switch code ?? -1 {
         case 0: return "sun"
@@ -516,9 +529,14 @@ struct WeatherFX: View {
         Group {
             if kind == "none" {
                 Color.clear
-            } else if animated {
+            } else if animated && Self.motionAllowed {
+                // 5.2 perf: rain/snow at 24fps, sun/cloud
+                // drift at 10fps — the canvas is decoration,
+                // 30fps full-card redraws were pure heat.
                 TimelineView(.animation(
-                    minimumInterval: 1.0 / 30.0)) { context in
+                    minimumInterval: kind == "rain"
+                        || kind == "snow"
+                        ? 1.0 / 24.0 : 1.0 / 10.0)) { context in
                     canvas(at: context.date
                         .timeIntervalSinceReferenceDate)
                 }

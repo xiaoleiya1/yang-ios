@@ -619,7 +619,11 @@ struct DriveView: View {
 
             ScrollView {
                 LazyVStack(spacing: YangLayout.gap) {
-                    if sortedItems.isEmpty && !loading {
+                    // Sorted once per evaluation (5.2): the
+                    // computed property re-sorted on every
+                    // reference below (5+ times per body).
+                    let sorted = sortedItems
+                    if sorted.isEmpty && !loading {
                         VStack(spacing: 12) {
                             Image(systemName: trash ? "trash" : "folder")
                                 .font(.system(size: 26, weight: .light))
@@ -649,24 +653,24 @@ struct DriveView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 48)
                     }
-                    if !sortedItems.isEmpty && gridLayout {
+                    if !sorted.isEmpty && gridLayout {
                         LazyVGrid(columns: [
                             GridItem(.adaptive(minimum: 104),
                                      spacing: 12),
                         ], spacing: 12) {
-                            ForEach(sortedItems) { item in
+                            ForEach(sorted) { item in
                                 itemGridCell(item)
                             }
                         }
-                    } else if !sortedItems.isEmpty {
+                    } else if !sorted.isEmpty {
                         // One grouped card, hairlines between
                         // files — a card per file was a wall of
                         // boxes (same fix as notifications).
-                        VStack(spacing: 0) {
-                            ForEach(Array(sortedItems.enumerated()),
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(sorted.enumerated()),
                                     id: \.element.id) { index, item in
                                 itemRow(item)
-                                if index < sortedItems.count - 1 {
+                                if index < sorted.count - 1 {
                                     YangRowDivider(inset: 60)
                                 }
                             }
@@ -1762,12 +1766,16 @@ struct DriveView: View {
         return String(format: "%.2f GB", bytes / 1073741824)
     }
 
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 HH:mm"; return f
+    }()
+
     static func dateText(_ at: Double) -> String {
         guard at > 0 else { return "" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "M月d日 HH:mm"
-        return formatter.string(from: Date(timeIntervalSince1970: at))
+        return dateFormatter.string(
+            from: Date(timeIntervalSince1970: at))
     }
 }
 

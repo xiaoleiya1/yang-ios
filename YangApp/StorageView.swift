@@ -109,7 +109,7 @@ struct StorageView: View {
     private var content: some View {
         GeometryReader { geo in
             ScrollView {
-                VStack(alignment: .leading,
+                LazyVStack(alignment: .leading,
                        spacing: YangLayout.sectionGap) {
                     // 横屏/宽屏：目标与电脑状态并排，
                     // 竖屏上下排，同一套玻璃卡片。

@@ -85,7 +85,7 @@ struct SettingsView: View {
             ZStack {
                 YangBackground()
                 ScrollView {
-                    VStack(spacing: YangLayout.sectionGap) {
+                    LazyVStack(spacing: YangLayout.sectionGap) {
                         adminEntry
                         localCard
                         aboutCard

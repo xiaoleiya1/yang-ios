@@ -219,7 +219,7 @@ struct AccountingView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             ScrollView {
-                VStack(alignment: .leading, spacing: YangLayout.gap) {
+                LazyVStack(alignment: .leading, spacing: YangLayout.gap) {
                     header
                     quoteCard
                     summaryCard
@@ -655,17 +655,22 @@ struct AccountingView: View {
         .accessibilityLabel(prominent ? "记支出" : "记收入")
     }
 
-    private var monthText: String {
+    private static let monthFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy年M月"
-        return f.string(from: month)
+        f.dateFormat = "yyyy年M月"; return f
+    }()
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 EEEE"; return f
+    }()
+
+    private var monthText: String {
+        Self.monthFormatter.string(from: month)
     }
     private func dayText(_ day: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M月d日 EEEE"
-        return f.string(from: day)
+        Self.dayFormatter.string(from: day)
     }
     private func shiftMonth(_ delta: Int) {
         month = Calendar.current.date(byAdding: .month, value: delta,

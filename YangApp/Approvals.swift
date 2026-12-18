@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 /// Global approval dialog: Android pairing requests. Polled
 /// while the app is in the foreground (the push notification
@@ -45,6 +46,11 @@ final class ApprovalCenter: ObservableObject {
     }
 
     func poll() async {
+        // Foreground only (5.2): the 5s timer also fired
+        // during resign-active transitions; a pairing push
+        // deep-link still forces an immediate poll on open.
+        guard UIApplication.shared.applicationState == .active
+        else { return }
         // A request left on screen past its 5-minute life
         // can only fail; retire it so polling resumes.
         if let current = pairRequest, current.at > 0,

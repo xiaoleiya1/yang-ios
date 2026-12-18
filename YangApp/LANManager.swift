@@ -174,6 +174,14 @@ final class LANManager: ObservableObject {
     private func resolve(_ endpoint: NWEndpoint) {
         guard case let .service(name, _, _, _) = endpoint,
               resolving[name] == nil else { return }
+        // Already listed (5.2): browse callbacks fire on
+        // any TXT/interface change and used to re-resolve
+        // every device, churning `discovered` (and every
+        // label observing it). Departures prune the entry,
+        // so a returning device resolves afresh; TXT
+        // updates apply in place via applyTXT.
+        if discovered.contains(where: {
+            $0.serviceName == name }) { return }
         let token = UUID()
         resolving[name] = token
         let connection = NWConnection(to: endpoint, using: .tcp)

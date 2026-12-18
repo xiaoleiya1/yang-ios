@@ -36,14 +36,17 @@ struct HonorView: View {
     // current by version check). Browsing, category filtering
     // and full-text search all run locally — zero network wait,
     // works offline. The server stays the source of truth.
-    @State private var db: HonorLocalDB? = HonorLocalDB.load()
+    @State private var db: HonorLocalDB? = HonorLocalDB.cached()
     @State private var entries: [HonorSummary] = []
     @State private var totalEntries: Int = 0
     @State private var visibleCount = 50
     @State private var syncing = false
     @State private var syncFailed = false
     @State private var searchTask: Task<Void, Never>?
-    @State private var store = HonorLocalDB.load()?.store
+    // Same cached load as `db` above (5.2: this used to
+    // read + decode the whole database a second time,
+    // synchronously, on every entry to the page).
+    @State private var store = HonorLocalDB.cached()?.store
         ?? HonorStoreData()
 
     private var categories: [HonorCategoryMeta] {
@@ -136,7 +139,6 @@ struct HonorView: View {
                 }
             }
         }
-        .background(YangBackground())
         .toastOverlay(toast)
         .task {
             applyLocal()
@@ -224,7 +226,7 @@ struct HonorView: View {
 
     private var content: some View {
         ScrollView {
-            VStack(alignment: .leading,
+            LazyVStack(alignment: .leading,
                    spacing: YangLayout.sectionGap) {
                 if showOverview {
                     overviewSection
@@ -357,20 +359,7 @@ struct HonorView: View {
         prefs.recents.compactMap { summary(id: $0) }
     }
     private func summary(id: String) -> HonorSummary? {
-        guard let db else { return nil }
-        for category in db.categories {
-            if let item = category.items.first(
-                where: { $0.id == id }) {
-                return HonorSummary(
-                    id: item.id, title: item.title,
-                    series: item.series, tags: item.tags,
-                    excerpt: String(item.body.prefix(120)),
-                    source: item.source, updated: item.updated,
-                    category: category.id,
-                    categoryName: category.name)
-            }
-        }
-        return nil
+        db?.summary(id: id)
     }
 
     @ViewBuilder
@@ -777,7 +766,7 @@ struct HonorView: View {
     /// flow in a single page (title + body), expand inline,
     /// no per-entry cards (2026-12-18).
     private var readingView: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(Array(entries.enumerated()),
                     id: \.element.id) { index, entry in
                 readingSection(entry)
@@ -870,7 +859,7 @@ struct HonorView: View {
     private var searchPreview: some View {
         let groups = Dictionary(grouping: entries,
                                 by: \.categoryName)
-        return VStack(alignment: .leading,
+        return LazyVStack(alignment: .leading,
                       spacing: YangLayout.sectionGap) {
             ForEach(groups.keys.sorted(), id: \.self) { name in
                 VStack(alignment: .leading, spacing: 8) {
@@ -898,7 +887,7 @@ struct HonorView: View {
 
     private func entryRows(_ list: [HonorSummary],
                            showCategory: Bool) -> some View {
-        VStack(spacing: 0) {
+        LazyVStack(spacing: 0) {
             ForEach(Array(list.enumerated()),
                     id: \.element.id) { index, entry in
                 entryRow(entry, showCategory: showCategory)
@@ -2002,10 +1991,46 @@ struct HonorView: View {
 
     // MARK: - Data
 
+    @State private var applyGeneration = 0
+
     /// Local query: category filter or full-text search over
     /// the downloaded database. Instant, no network.
+    /// 5.2: the scan (lowercasing every body) runs detached;
+    /// a generation tag drops stale results when the query
+    /// or category changed mid-scan.
     private func applyLocal() {
-        guard let db else { entries = []; totalEntries = 0; return }
+        applyGeneration += 1
+        let generation = applyGeneration
+        let snapshot = db
+        let queryText = search
+        let category = categoryID
+        let filter = selectedFilter
+        let favoriteIDs = prefs.favorites
+        let recentIDs = prefs.recents
+        let limit = visibleCount
+        Task.detached(priority: .userInitiated) {
+            let result = Self.query(
+                db: snapshot, search: queryText,
+                categoryID: category, selectedFilter: filter,
+                favorites: favoriteIDs, recents: recentIDs,
+                limit: limit)
+            await MainActor.run {
+                guard generation == applyGeneration else {
+                    return
+                }
+                entries = result.entries
+                totalEntries = result.total
+            }
+        }
+    }
+
+    private nonisolated static func query(
+        db: HonorLocalDB?, search: String,
+        categoryID: String, selectedFilter: String?,
+        favorites: [String], recents: [String],
+        limit: Int
+    ) -> (entries: [HonorSummary], total: Int) {
+        guard let db else { return ([], 0) }
         let query = search.trimmingCharacters(in: .whitespaces)
             .lowercased()
         func make(_ category: HonorCategory,
@@ -2020,15 +2045,15 @@ struct HonorView: View {
         }
         var hits: [HonorSummary] = []
         if query.isEmpty, categoryID == "home" {
-            entries = []
-            totalEntries = db.total
-            return
+            return ([], db.total)
         }
         if query.isEmpty,
            categoryID == "fav" || categoryID == "recent" {
             let ids = categoryID == "fav"
-                ? prefs.favorites : prefs.recents
-            hits = ids.compactMap { summary(id: $0) }
+                ? favorites : recents
+            hits = ids.compactMap { id in
+                db.summary(id: id)
+            }
         } else {
             for category in db.categories {
                 if query.isEmpty, category.id != categoryID {
@@ -2051,8 +2076,7 @@ struct HonorView: View {
                 }
             }
         }
-        totalEntries = hits.count
-        entries = Array(hits.prefix(visibleCount))
+        return (Array(hits.prefix(limit)), hits.count)
     }
 
     private var syncStatusLine: some View {
@@ -2499,21 +2523,66 @@ struct HonorLocalDB: Codable {
     var store: HonorStoreData
     var lastUploadSummary: String? = nil
 
+    private static let syncedFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "MM-dd HH:mm"; return f
+    }()
+
     var syncedAtText: String {
         guard syncedAt > 0 else { return "" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "MM-dd HH:mm"
-        return formatter.string(
+        return Self.syncedFormatter.string(
             from: Date(timeIntervalSince1970: syncedAt))
     }
 
     func item(id: String) -> HonorItem? {
-        for category in categories {
-            if let hit = category.items.first(
-                where: { $0.id == id }) { return hit }
+        Self.index(for: self)[id]?.item
+    }
+
+    func summary(id: String) -> HonorSummary? {
+        guard let hit = Self.index(for: self)[id]
+        else { return nil }
+        return HonorSummary(
+            id: hit.item.id, title: hit.item.title,
+            series: hit.item.series, tags: hit.item.tags,
+            excerpt: String(hit.item.body.prefix(120)),
+            source: hit.item.source, updated: hit.item.updated,
+            category: hit.category.id,
+            categoryName: hit.category.name)
+    }
+
+    /// id -> (category, item) index, built once per
+    /// database version (5.2: item(id:) used to linear-scan
+    /// all ~800 entries for every row of every render).
+    private struct Indexed {
+        var category: HonorCategory
+        var item: HonorItem
+    }
+    private static let indexLock = NSLock()
+    private static var indexCache: (
+        version: String, syncedAt: Double, total: Int,
+        map: [String: Indexed])?
+
+    private static func index(
+        for db: HonorLocalDB) -> [String: Indexed] {
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        if let cache = indexCache,
+           cache.version == db.version,
+           cache.syncedAt == db.syncedAt,
+           cache.total == db.total {
+            return cache.map
         }
-        return nil
+        var map: [String: Indexed] = [:]
+        map.reserveCapacity(db.total)
+        for category in db.categories {
+            for item in category.items {
+                map[item.id] = Indexed(
+                    category: category, item: item)
+            }
+        }
+        indexCache = (db.version, db.syncedAt, db.total, map)
+        return map
     }
 
     private static var fileURL: URL? {
@@ -2531,14 +2600,40 @@ struct HonorLocalDB: Codable {
             HonorLocalDB.self, from: data)
     }
 
+    /// Process-wide cached copy (5.2): entering the page
+    /// used to read + decode the whole file twice on the
+    /// main thread. `save()` refreshes the cache.
+    private static let cacheLock = NSLock()
+    private static var cache: HonorLocalDB??
+    private static let saveQueue = DispatchQueue(
+        label: "yang.honor-db", qos: .utility)
+
+    static func cached() -> HonorLocalDB? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cache { return cache }
+        let loaded = load()
+        cache = loaded
+        return loaded
+    }
+
     func save() {
-        guard let fileURL = Self.fileURL,
-              let data = try? JSONEncoder().encode(self)
-        else { return }
-        try? FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true)
-        try? data.write(to: fileURL, options: .atomic)
+        Self.cacheLock.lock()
+        Self.cache = self
+        Self.cacheLock.unlock()
+        // Encode + write off the main thread (5.2): the
+        // whole catalog re-encoded synchronously on every
+        // sync/store refresh, hitching the page.
+        let snapshot = self
+        Self.saveQueue.async {
+            guard let fileURL = Self.fileURL,
+                  let data = try? JSONEncoder().encode(snapshot)
+            else { return }
+            try? FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try? data.write(to: fileURL, options: .atomic)
+        }
     }
 }
 

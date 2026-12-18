@@ -50,7 +50,7 @@ struct AdminView: View {
                 }
             } else {
                 ScrollView {
-                    VStack(spacing: 12) {
+                    LazyVStack(spacing: 12) {
                         securityGroup
                         pushGroup
                         homeGroup
@@ -65,7 +65,6 @@ struct AdminView: View {
                 .scrollIndicators(.hidden)
             }
         }
-        .background(YangBackground())
         .toastOverlay(toast)
         .sheet(isPresented: $showPasswordSheet) {
             ChangePasswordSheet(toast: toast)

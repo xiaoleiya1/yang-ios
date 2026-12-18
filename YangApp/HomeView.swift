@@ -153,6 +153,7 @@ struct HomeView: View {
         .scrollDisabled(isPaging)
         .refreshable { store.refreshAll() }
         .onAppear {
+            store.homeVisible = true
             store.start()
             // Home shows the Android channel live, so LAN
             // discovery runs here too (one permission prompt,
@@ -160,6 +161,7 @@ struct HomeView: View {
             LANManager.shared.startBrowsing()
         }
         .onDisappear {
+            store.homeVisible = false
             // Never leave the page scroll locked or the label
             // up if a swipe is interrupted by navigation.
             isPaging = false
@@ -489,19 +491,33 @@ struct HomeView: View {
     }
 
     private var greetingCard: some View {
-        ZStack {
-            WeatherFX(code: store.weather?.code)
+        // Off-screen neighbour in the pager: no rain canvas,
+        // no per-second clock redraws (5.2).
+        let active = selectedCard == .greeting
+        return ZStack {
+            WeatherFX(code: store.weather?.code,
+                      animated: active)
                 .clipShape(RoundedRectangle(
                     cornerRadius: YangLayout.radiusHero,
                     style: .continuous))
-            greetingCardContent
+            greetingCardContent(active: active)
         }
     }
 
-    private var greetingCardContent: some View {
+    @ViewBuilder
+    private func greetingCardContent(active: Bool) -> some View {
         cardShell(interactive: true) {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let now = context.date
+            if active {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    greetingClock(context.date)
+                }
+            } else {
+                greetingClock(Date())
+            }
+        }
+    }
+
+    private func greetingClock(_ now: Date) -> some View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(Self.greeting(now))
                         .font(.subheadline.weight(.medium))
@@ -544,10 +560,8 @@ struct HomeView: View {
                             }
                         }
                     }
-                    Spacer()
-                    dayProgress(now)
-                }
-            }
+            Spacer()
+            dayProgress(now)
         }
     }
 
@@ -778,9 +792,21 @@ struct HomeView: View {
             TabView(selection: Binding(
                 get: { expandedSelection ?? card },
                 set: { expandedSelection = $0 })) {
-                ForEach(cards) { item in
-                    expandedSheet(item)
-                        .tag(item as Card?)
+                ForEach(Array(cards.enumerated()),
+                        id: \.element) { index, item in
+                    // TabView builds every page: the other
+                    // sheets (weather grid, notification
+                    // list) cost real layout off-screen.
+                    // Build selected ±1 only (5.2).
+                    let selected = cards.firstIndex(
+                        of: expandedSelection ?? card) ?? 0
+                    if abs(index - selected) <= 1 {
+                        expandedSheet(item)
+                            .tag(item as Card?)
+                    } else {
+                        Color.clear
+                            .tag(item as Card?)
+                    }
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
@@ -830,7 +856,6 @@ struct HomeView: View {
                     expandedCard = nil
                     onOpenRemote()
                 })
-            .background(YangBackground())
         } else {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -968,7 +993,6 @@ struct HomeView: View {
             }
             .padding(22)
         }
-        .background(YangBackground())
         }
     }
 
@@ -1226,18 +1250,35 @@ struct HomeView: View {
         }
     }
 
+    // Cached formatters (5.2): DateFormatter creation is
+    // notoriously expensive and these ran per row/second.
+    private static let hourFormatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH时"; return f
+    }()
+    private static let weekdayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "EEE"; return f
+    }()
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm"; return f
+    }()
+    private static let secondsFormatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "ss"; return f
+    }()
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 EEEE"; return f
+    }()
+
     static func hourText(_ at: Double) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH时"
-        return formatter.string(
+        hourFormatter.string(
             from: Date(timeIntervalSince1970: at))
     }
 
     static func dayText(_ at: Double) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "EEE"
-        return formatter.string(
+        weekdayFormatter.string(
             from: Date(timeIntervalSince1970: at))
     }
 
@@ -1413,22 +1454,15 @@ struct HomeView: View {
     }
 
     static func timeText(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        timeFormatter.string(from: date)
     }
 
     static func secondsText(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "ss"
-        return formatter.string(from: date)
+        secondsFormatter.string(from: date)
     }
 
     static func dateText(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "M月d日 EEEE"
-        return formatter.string(from: date)
+        dateFormatter.string(from: date)
     }
 
     static func uptimeText(_ seconds: Int?) -> String {
@@ -1496,12 +1530,8 @@ struct NotifyRow: View {
     private var avatar: some View {
         Group {
             if let url = item.imageURL {
-                AsyncImage(url: url) { phase in
-                    if let image = phase.image {
-                        image.resizable().scaledToFill()
-                    } else {
-                        fallback
-                    }
+                YangRemoteImage(url: url, maxPixel: 128) {
+                    fallback
                 }
             } else {
                 fallback
@@ -1522,12 +1552,21 @@ struct NotifyRow: View {
         }
     }
 
+    private static let dayTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M/d HH:mm"; return f
+    }()
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "HH:mm"; return f
+    }()
+
     private var timeText: String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = showDate
+        let formatter = showDate
             || !Calendar.current.isDateInToday(item.date)
-            ? "M/d HH:mm" : "HH:mm"
+            ? Self.dayTimeFormatter : Self.timeFormatter
         return formatter.string(from: item.date)
     }
 }
@@ -1629,7 +1668,7 @@ struct NotificationsView: View {
                     .refreshable { store.fetchHistory() }
                 } else {
                     ScrollView {
-                        VStack(spacing: 0) {
+                        LazyVStack(spacing: 0) {
                             ForEach(Array(shown.enumerated()),
                                     id: \.element.id) { index, item in
                                 Button {

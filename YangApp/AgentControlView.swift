@@ -139,18 +139,26 @@ final class FirstStatusStore: ObservableObject {
     }
 
     private func apply(_ status: Status) {
-        loaded = true
-        failed = false
+        // Change-only assignment (5.2): the long-poll returns
+        // at least every ~15s and every @Published set
+        // re-rendered the capsule + shell.
+        if !loaded { loaded = true }
+        if failed { failed = false }
         failures = 0
-        wsConnected = status.wsConnected == true
-        androidPaired = status.androidPaired != false
+        let ws = status.wsConnected == true
+        if wsConnected != ws { wsConnected = ws }
+        let paired = status.androidPaired != false
+        if androidPaired != paired { androidPaired = paired }
         let next = status.busy == true ? status.current : nil
         // Title too: the same command's detail changes as
         // it progresses, and id/status alone froze the line.
+        var changed = false
         if next?.id != current?.id || next?.status != current?.status
             || next?.title != current?.title {
             current = next
+            changed = true
         }
+        guard changed else { return }
         LiveActivityManager.shared.noteAgent(
             busy: busy, text: line,
             since: current?.createdMs.map { $0 / 1000 } ?? 0)
@@ -394,10 +402,36 @@ final class OngoingStore: ObservableObject {
         tasks.values.max { $0.priority < $1.priority }
     }
 
+    private var lastSetAt: [String: Date] = [:]
+
     func set(id: String, title: String, detail: String,
              progress: Double? = nil, priority: Int,
              route: String) {
         let clamped = progress.map { min(1, max(0, $0)) }
+        // No-op / throttle (5.2): progress producers call
+        // this per chunk/photo; every call re-rendered the
+        // whole shell (ContentView observes this store)
+        // and pushed a Live Activity update. Identical
+        // state is dropped; progress-only updates land at
+        // most twice a second unless finished.
+        if let existing = tasks[id],
+           existing.title == title,
+           existing.priority == priority,
+           existing.route == route {
+            let delta = abs((existing.progress ?? -1)
+                            - (clamped ?? -1))
+            let finished = (clamped ?? 0) >= 1
+            if existing.detail == detail, delta < 0.005 {
+                return
+            }
+            if !finished,
+               let last = lastSetAt[id],
+               Date().timeIntervalSince(last) < 0.5,
+               delta < 0.02 {
+                return
+            }
+        }
+        lastSetAt[id] = Date()
         tasks[id] = Task(id: id, title: title, detail: detail,
                          progress: clamped, priority: priority,
                          route: route)
@@ -407,7 +441,10 @@ final class OngoingStore: ObservableObject {
     }
 
     func end(id: String) {
-        tasks.removeValue(forKey: id)
+        lastSetAt[id] = nil
+        guard tasks.removeValue(forKey: id) != nil else {
+            return
+        }
         LiveActivityManager.shared.endOngoing(id: id)
     }
 }

@@ -49,6 +49,7 @@ final class PhotoBackupManager: ObservableObject {
     private var routePCOnline = false
     private var cancelRequested = false
     private var sincePersist = 0
+    private var lastProgressPublish = Date.distantPast
 
     private var storeURL: URL {
         let dir = FileManager.default.urls(
@@ -67,9 +68,18 @@ final class PhotoBackupManager: ObservableObject {
         }
     }
 
+    private static let persistQueue = DispatchQueue(
+        label: "yang.photo-backup", qos: .utility)
+
     private func persist() {
-        if let data = try? JSONEncoder().encode(entries) {
-            try? data.write(to: storeURL, options: .atomic)
+        // Encode + write off-main (5.2): entries grow to
+        // thousands and this ran during backup on main.
+        let snapshot = entries
+        let url = storeURL
+        Self.persistQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 
@@ -182,6 +192,7 @@ final class PhotoBackupManager: ObservableObject {
         }
         await fetchRoute()
         var failed = 0
+        var doneCount = 0
         for asset in pending {
             if cancelRequested {
                 statusText = "已暂停，下次继续"
@@ -195,11 +206,20 @@ final class PhotoBackupManager: ObservableObject {
             } catch {
                 failed += 1
             }
-            progressDone += 1
-            statusText = "正在备份 \(progressDone)/\(progressTotal)"
-                + (failed > 0 ? " · \(failed) 张失败" : "")
-            let done = progressDone, totalCount = progressTotal
-            Task { @MainActor in
+            doneCount += 1
+            // Publish at most twice a second (5.2): every
+            // photo used to re-render the album grid (it
+            // observes this manager) plus the shell capsule.
+            let now = Date()
+            if doneCount >= progressTotal
+                || now.timeIntervalSince(lastProgressPublish)
+                    >= 0.5 {
+                lastProgressPublish = now
+                progressDone = doneCount
+                statusText = "正在备份 \(doneCount)/\(progressTotal)"
+                    + (failed > 0 ? " · \(failed) 张失败" : "")
+                let done = doneCount
+                let totalCount = progressTotal
                 OngoingStore.shared.set(
                     id: "backup", title: "相册备份",
                     detail: "\(done)/\(totalCount)",
@@ -208,6 +228,7 @@ final class PhotoBackupManager: ObservableObject {
                     priority: 80, route: "album")
             }
         }
+        progressDone = doneCount
         if !cancelRequested {
             statusText = failed == 0
                 ? "备份完成" : "备份完成，\(failed) 张失败，下次重试"
@@ -341,10 +362,13 @@ final class PhotoBackupManager: ObservableObject {
                      routeTarget + (routePCOnline ? " pc-online" : ""))
     }
 
+    private static let monthFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM"; return f
+    }()
+
     private func albumRel(_ asset: PHAsset, _ filename: String) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM"
-        let month = formatter.string(
+        let month = Self.monthFormatter.string(
             from: asset.creationDate ?? Date())
         return "iPhone/\(month)/\(filename)"
     }

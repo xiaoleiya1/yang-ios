@@ -48,7 +48,16 @@ private struct AlbumPage: Decodable {
 /// scrolling back never re-downloads. Disk lives in Caches
 /// (system may purge it; that only costs a re-fetch).
 enum AlbumThumbCache {
-    private static let memory = NSCache<NSString, UIImage>()
+    private static let memory: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 600
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }()
+    private static let lock = NSLock()
+    private static var inflight: [String: Task<UIImage?, Never>] = [:]
+    /// Grid cells are ~110pt; 320px covers @3x.
+    private static let maxPixel: CGFloat = 320
 
     private static var dir: URL {
         let base = FileManager.default.urls(
@@ -62,29 +71,61 @@ enum AlbumThumbCache {
     static func image(for item: AlbumItem) async -> UIImage? {
         let key = item.id as NSString
         if let hit = memory.object(forKey: key) { return hit }
-        let file = dir.appendingPathComponent(item.id + ".jpg")
-        if let data = try? Data(contentsOf: file),
-           let image = UIImage(data: data) {
-            memory.setObject(image, forKey: key)
+        lock.lock()
+        if let existing = inflight[item.id] {
+            lock.unlock()
+            return await existing.value
+        }
+        // 5.2: disk read + decode + JPEG re-encode used to
+        // run on the main actor (cell .task inherits it) —
+        // the album grid's scroll hitch. All of it now runs
+        // detached, downsampled to cell size, deduped.
+        let task = Task<UIImage?, Never>.detached(
+            priority: .userInitiated) {
+            let file = dir.appendingPathComponent(
+                item.id + ".jpg")
+            if let data = try? Data(contentsOf: file),
+               let image = YangImageCache.downsample(
+                   data, maxPixel: maxPixel) {
+                memory.setObject(
+                    image, forKey: key,
+                    cost: Int(image.size.width
+                              * image.size.height) * 4)
+                return image
+            }
+            // Server thumbnail first; original only as a
+            // fallback for formats ffmpeg cannot scale.
+            var data = try? await YangAPI.data(YangAPI.request(
+                "/tools/drive/api/thumb?id=\(item.id)"))
+            if data == nil, !item.isVideo {
+                data = try? await YangAPI.data(YangAPI.request(
+                    "/tools/drive/api/download?id=\(item.id)&inline=1"))
+            }
+            guard let data,
+                  let image = YangImageCache.downsample(
+                      data, maxPixel: maxPixel)
+            else { return nil }
+            memory.setObject(
+                image, forKey: key,
+                cost: Int(image.size.width
+                          * image.size.height) * 4)
+            // Cache a scaled copy, not a multi-MB original.
+            if let jpeg = image.jpegData(
+                compressionQuality: 0.8) {
+                try? jpeg.write(to: file, options: .atomic)
+            }
             return image
         }
-        // Server thumbnail first; original only as a fallback
-        // for formats ffmpeg cannot scale.
-        var data = try? await YangAPI.data(YangAPI.request(
-            "/tools/drive/api/thumb?id=\(item.id)"))
-        if data == nil, !item.isVideo {
-            data = try? await YangAPI.data(YangAPI.request(
-                "/tools/drive/api/download?id=\(item.id)&inline=1"))
+        inflight[item.id] = task
+        lock.unlock()
+        defer {
+            lock.lock()
+            if inflight[item.id] == task {
+                inflight[item.id] = nil
+            }
+            lock.unlock()
         }
-        guard let data, let image = UIImage(data: data) else {
-            return nil
-        }
-        memory.setObject(image, forKey: key)
-        // Cache a scaled copy, not a multi-MB original.
-        if let jpeg = image.jpegData(compressionQuality: 0.8) {
-            try? jpeg.write(to: file, options: .atomic)
-        }
-        return image
+        return await task.value
     }
 
     static func evict(_ id: String) {
@@ -304,7 +345,7 @@ struct AlbumView: View {
 
     private var cloudContent: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: 16) {
                 tabPicker
                 PhotoBackupView(toast: toast)
                 personalAlbums
@@ -404,15 +445,24 @@ struct AlbumView: View {
         return result
     }
 
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日"; return f
+    }()
+    private static let yearDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "yyyy年M月d日"; return f
+    }()
+
     static func dayTitle(_ date: Date) -> String {
         let calendar = Calendar.current
         if calendar.isDateInToday(date) { return "今天" }
         if calendar.isDateInYesterday(date) { return "昨天" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = calendar.isDate(
+        let formatter = calendar.isDate(
             date, equalTo: Date(), toGranularity: .year)
-            ? "M月d日" : "yyyy年M月d日"
+            ? dayFormatter : yearDayFormatter
         return formatter.string(from: date)
     }
 
@@ -565,7 +615,9 @@ private struct AlbumViewer: View {
             TabView(selection: $index) {
                 ForEach(Array(items.enumerated()), id: \.element.id) {
                     offset, item in
-                    AlbumPageView(item: item, active: offset == index)
+                    AlbumPageView(item: item,
+                                  active: offset == index,
+                                  nearby: abs(offset - index) <= 1)
                         .tag(offset)
                 }
             }
@@ -719,6 +771,9 @@ private struct AlbumViewer: View {
 private struct AlbumPageView: View {
     var item: AlbumItem
     var active: Bool
+    /// Selected ±1: only these load (5.2 — every page in
+    /// the TabView used to fetch its original).
+    var nearby: Bool = true
 
     @State private var image: UIImage?
     @State private var player: AVPlayer?
@@ -776,7 +831,9 @@ private struct AlbumPageView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: item.id) { await load() }
+        .task(id: nearby) {
+            if nearby { await load() }
+        }
         .onChange(of: active) { isActive in
             if item.isVideo {
                 if isActive { player?.play() } else { player?.pause() }
@@ -837,7 +894,10 @@ private struct AlbumPageView: View {
         image = await AlbumThumbCache.image(for: item)
         if let data = try? await YangAPI.data(YangAPI.request(
             "/tools/drive/api/download?id=\(item.id)&inline=1")),
-           let original = UIImage(data: data) {
+           let original = await Task.detached(
+               priority: .userInitiated, operation: {
+                   YangImageCache.downsample(data, maxPixel: 2048)
+               }).value {
             image = original
         } else if image == nil {
             failed = true
@@ -872,7 +932,7 @@ private struct LocalAlbumView: View {
                 }
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                    LazyVStack(alignment: .leading, spacing: 16) {
                         Text("本机共 \(assets.count) 项 · 已备份 \(manager.backed) 张")
                             .font(.caption)
                             .foregroundStyle(YangTheme.secondary)
@@ -1063,7 +1123,8 @@ private struct LocalViewer: View {
             TabView(selection: $index) {
                 ForEach(Array(assets.enumerated()),
                         id: \.element.localIdentifier) { offset, asset in
-                    LocalPage(asset: asset, active: offset == index)
+                    LocalPage(asset: asset, active: offset == index,
+                              nearby: abs(offset - index) <= 1)
                         .tag(offset)
                 }
             }
@@ -1097,6 +1158,7 @@ private struct LocalViewer: View {
 private struct LocalPage: View {
     var asset: PHAsset
     var active: Bool
+    var nearby: Bool = true
     @State private var image: UIImage?
     @State private var player: AVPlayer?
 
@@ -1117,7 +1179,9 @@ private struct LocalPage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: asset.localIdentifier) { await load() }
+        .task(id: nearby) {
+            if nearby { await load() }
+        }
         .onChange(of: active) { isActive in
             if isActive { player?.play() } else { player?.pause() }
         }
@@ -1149,7 +1213,9 @@ private struct LocalPage: View {
         image = await withCheckedContinuation { continuation in
             PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: PHImageManagerMaximumSize,
+                // Screen-sized, not the full original:
+                // a 48MP decode per page is pure hitch.
+                targetSize: CGSize(width: 2048, height: 2048),
                 contentMode: .aspectFit, options: options) {
                     result, _ in
                     continuation.resume(returning: result)

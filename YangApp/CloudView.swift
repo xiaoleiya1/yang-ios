@@ -14,6 +14,9 @@ struct CloudView: View {
     var initialTab: CloudTab
     var onBack: () -> Void
     @State private var tab: CloudTab
+    /// Tabs mount on first visit only (5.2): both pages
+    /// used to load + render under opacity 0 from entry.
+    @State private var visited: Set<CloudTab> = []
     @Namespace private var segmentGlass
 
     init(initialTab: CloudTab? = nil,
@@ -40,21 +43,26 @@ struct CloudView: View {
                 // （文件点不回相册， 2026-12-18).
                 .zIndex(2)
             ZStack {
-                AlbumView(embedded: true) { onBack() }
-                    .opacity(tab == .album ? 1 : 0)
-                    .allowsHitTesting(tab == .album)
-                    .accessibilityHidden(tab != .album)
-                    .zIndex(tab == .album ? 1 : 0)
-                DriveView(embedded: true) { onBack() }
-                    .opacity(tab == .files ? 1 : 0)
-                    .allowsHitTesting(tab == .files)
-                    .accessibilityHidden(tab != .files)
-                    .zIndex(tab == .files ? 1 : 0)
+                if tab == .album || visited.contains(.album) {
+                    AlbumView(embedded: true) { onBack() }
+                        .opacity(tab == .album ? 1 : 0)
+                        .allowsHitTesting(tab == .album)
+                        .accessibilityHidden(tab != .album)
+                        .zIndex(tab == .album ? 1 : 0)
+                }
+                if tab == .files || visited.contains(.files) {
+                    DriveView(embedded: true) { onBack() }
+                        .opacity(tab == .files ? 1 : 0)
+                        .allowsHitTesting(tab == .files)
+                        .accessibilityHidden(tab != .files)
+                        .zIndex(tab == .files ? 1 : 0)
+                }
             }
             .animation(YangMotion.page, value: tab)
         }
-        .background(YangBackground())
+        .onAppear { visited.insert(tab) }
         .onChange(of: tab) { value in
+            visited.insert(value)
             UserDefaults.standard.set(
                 value.rawValue, forKey: "yang-cloud-tab")
         }

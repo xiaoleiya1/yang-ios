@@ -89,8 +89,11 @@ final class RemoteSession: NSObject, ObservableObject {
     /// Cumulative frame traffic since `resetTraffic()` (the
     /// manual-streaming switch in 安卓控制 shows this so the
     /// owner can see what the live picture costs).
-    @Published var totalFrameBytes = 0
-    @Published var totalFrameCount = 0
+    // Not @Published (5.2): these incremented per frame
+    // and re-rendered the whole viewer chrome at frame
+    // rate; nothing displays them live.
+    var totalFrameBytes = 0
+    var totalFrameCount = 0
     @Published var relayOnline = false
     /// One-shot message for the page toast.
     @Published var message: String?
@@ -507,7 +510,8 @@ final class RemoteSession: NSObject, ObservableObject {
         if let latencyMs {
             parts.append("延迟 \(Int(latencyMs.rounded()))ms")
         }
-        statsText = parts.joined(separator: " · ")
+        let text = parts.joined(separator: " · ")
+        if statsText != text { statsText = text }
     }
 
     private func receiveLoop(_ task: URLSessionWebSocketTask) async {
@@ -645,10 +649,10 @@ final class RemoteSession: NSObject, ObservableObject {
               let type = object["type"] as? String else { return }
         switch type {
         case "devices":
-            relayOnline = true
+            if !relayOnline { relayOnline = true }
             retriedAuth = false
             let raw = object["devices"] as? [[String: Any]] ?? []
-            devices = Self.deduped(raw.compactMap { item in
+            let fresh = Self.deduped(raw.compactMap { item in
                 guard let id = item["device_id"] as? String
                 else { return nil }
                 let screen = item["screen"] as? [String: Any]
@@ -662,6 +666,7 @@ final class RemoteSession: NSObject, ObservableObject {
                     standby: item["standby"] as? Bool == true,
                     sameNetwork: item["same_network"] as? Bool == true)
             })
+            if devices != fresh { devices = fresh }
             // A failed LAN direct lands here: connect to the same
             // device through the relay as soon as it is listed.
             if let pending = pendingFallbackId,

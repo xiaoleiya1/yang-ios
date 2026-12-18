@@ -90,7 +90,6 @@ struct RemoteView: View {
                 }
             }
         }
-        .background(YangBackground())
         .toastOverlay(toast)
         .onAppear { LANManager.shared.startBrowsing() }
         .onChange(of: session.devices) { _ in
@@ -2824,14 +2823,11 @@ struct AndroidSettingsSheet: View {
                 .foregroundStyle(YangTheme.secondary)
             ForEach(items) { app in
                 HStack(spacing: 12) {
-                    AsyncImage(
-                        url: YangAPI.url("/api/icons/\(app.pkg).png")) {
-                        phase in
-                        if let image = phase.image {
-                            image.resizable().scaledToFill()
-                        } else {
-                            YangTheme.aurora
-                        }
+                    YangRemoteImage(
+                        url: YangAPI.url(
+                            "/api/icons/\(app.pkg).png"),
+                        maxPixel: 102) {
+                        YangTheme.aurora
                     }
                     .frame(width: 34, height: 34)
                     .clipShape(RoundedRectangle(cornerRadius: 9,

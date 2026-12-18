@@ -38,6 +38,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // registration, no queue polling, no keep-alive in
         // either Bark or YANG mode (2026-12-18).
         PushManager.shared.registerBackgroundRefresh()
+        // Roomier shared cache for avatars/icons (5.2).
+        URLCache.shared = URLCache(
+            memoryCapacity: 16 * 1024 * 1024,
+            diskCapacity: 64 * 1024 * 1024)
         // 屏幕常亮 is persisted, but was only applied when the toggle
         // changed in settings, so it silently reset on every launch.
         UIApplication.shared.isIdleTimerDisabled =
@@ -70,9 +74,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // and opening the notification sheet marks read.
         // (Clearing blindly here was why the badge and the
         // actual notifications disagreed.)
-        WidgetCenter.shared.reloadAllTimelines()
+        // Throttled (5.2): every activation used to reload
+        // all widget timelines; HomeStore reloads on real
+        // changes, this is just a freshness backstop.
+        if Date().timeIntervalSince(lastWidgetReload) > 300 {
+            lastWidgetReload = Date()
+            WidgetCenter.shared.reloadAllTimelines()
+        }
         Task { @MainActor in FirstStatusStore.shared.start() }
     }
+
+    private var lastWidgetReload = Date.distantPast
 
     // Show notifications while the app is in the foreground too.
     func userNotificationCenter(

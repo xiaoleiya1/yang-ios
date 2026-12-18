@@ -14,7 +14,7 @@ import UserNotifications
 final class HomeStore: ObservableObject {
     static let base = URL(string: "https://113.44.75.227")!
 
-    struct ServerState: Decodable {
+    struct ServerState: Decodable, Equatable {
         var online: Bool?
         var uptimeSeconds: Int?
         var cpuPercent: Double?
@@ -32,8 +32,8 @@ final class HomeStore: ObservableObject {
         }
     }
 
-    struct NetworkState: Decodable {
-        struct Interface: Decodable {
+    struct NetworkState: Decodable, Equatable {
+        struct Interface: Decodable, Equatable {
             var state: String?
             var rxBytes: Double?
             var txBytes: Double?
@@ -55,7 +55,7 @@ final class HomeStore: ObservableObject {
         }
     }
 
-    struct Reminder: Decodable, Identifiable {
+    struct Reminder: Decodable, Identifiable, Equatable {
         var kind: String?
         var text: String
         var priority: Int?
@@ -63,7 +63,7 @@ final class HomeStore: ObservableObject {
         var id: String { (kind ?? "") + text }
     }
 
-    struct AndroidState: Decodable {
+    struct AndroidState: Decodable, Equatable {
         var online: Bool?
         var model: String?
         var battery: Int?
@@ -132,12 +132,12 @@ final class HomeStore: ObservableObject {
         }
     }
 
-    struct PushRule: Decodable {
+    struct PushRule: Decodable, Equatable {
         var enabled: Bool?
         var channel: String?
     }
 
-    struct NotifyItem: Decodable, Identifiable {
+    struct NotifyItem: Decodable, Identifiable, Equatable {
         var title: String?
         var body: String?
         var icon: String?
@@ -333,6 +333,14 @@ final class HomeStore: ObservableObject {
 
     private var timers: [Timer] = []
     private var started = false
+    /// Home on screen right now (set by HomeView). The 5s
+    /// capsule poll only runs then; other pages get the
+    /// 60s cadence, background gets nothing (5.2).
+    var homeVisible = false
+    private var lastWidgetReloadAt = Date.distantPast
+    private var capsuleInFlight = false
+    private var historyInFlight = false
+    private var settingsInFlight = false
     private var transientTask: Task<Void, Never>?
     private var togglingNotifications = false
     private var locationDeniedHintShown = false
@@ -348,21 +356,42 @@ final class HomeStore: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        // First paint from the offline cache; the network
+        // refresh below replaces it when it lands.
+        if history.isEmpty { loadHistoryCache() }
         refreshAll()
         startLocation()
         // Server state is cheap and the card should feel live;
         // history also refreshes instantly on new pushes below.
-        timers.append(Timer.scheduledTimer(withTimeInterval: 5,
-                                           repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.fetchCapsule() }
-        })
-        timers.append(Timer.scheduledTimer(withTimeInterval: 60,
-                                           repeats: true) { [weak self] _ in
+        // 5.2: the 5s poll runs only while home is visible
+        // and the app is active — it used to fire on every
+        // page (and re-render home + reload all widgets).
+        let capsuleTimer = Timer.scheduledTimer(
+            withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.fetchHistory()
-                self?.fetchSettings()
+                guard let self, self.homeVisible,
+                      UIApplication.shared.applicationState
+                          == .active
+                else { return }
+                self.fetchCapsule()
             }
-        })
+        }
+        capsuleTimer.tolerance = 1
+        timers.append(capsuleTimer)
+        let slowTimer = Timer.scheduledTimer(
+            withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self,
+                      UIApplication.shared.applicationState
+                          == .active
+                else { return }
+                self.fetchCapsule()
+                self.fetchHistory()
+                self.fetchSettings()
+            }
+        }
+        slowTimer.tolerance = 5
+        timers.append(slowTimer)
         // No presence heartbeat and no keep-alive in either
         // channel: Bark pushes to the lock screen itself,
         // YANG records wait in the server queue until the
@@ -430,27 +459,102 @@ final class HomeStore: ObservableObject {
               (response as? HTTPURLResponse)?.statusCode == 200 else {
             return nil
         }
-        return try? JSONDecoder().decode(T.self, from: data)
+        // Decode off the main actor (history payloads are
+        // the big ones); assignment stays on main.
+        return await Task.detached(priority: .userInitiated) {
+            try? JSONDecoder().decode(T.self, from: data)
+        }.value
     }
 
     func fetchCapsule() {
+        guard !capsuleInFlight else { return }
+        capsuleInFlight = true
         Task {
+            defer { capsuleInFlight = false }
             let payload = await fetch(request("api/capsule"),
                                       as: CapsulePayload.self)
-            serverOnline = payload != nil
-            LiveActivityManager.shared.noteServer(
-                online: payload != nil)
-            guard let payload else { return }
-            server = payload.server
-            network = payload.network
-            android = payload.android
-            WidgetCenter.shared.reloadAllTimelines()
-            reminders = payload.reminders ?? []
+            let online = payload != nil
+            if serverOnline != online { serverOnline = online }
+            LiveActivityManager.shared.noteServer(online: online)
+            guard var payload else { return }
+            // Quantize to display precision first: cpu/rate
+            // jitter below what the cards can show must not
+            // count as a change (uptime shows minutes).
+            if var server = payload.server {
+                server.cpuPercent = server.cpuPercent?.rounded()
+                server.memoryUsedPercent =
+                    server.memoryUsedPercent?.rounded()
+                server.diskUsedPercent =
+                    server.diskUsedPercent?.rounded()
+                server.load1 = server.load1.map {
+                    ($0 * 100).rounded() / 100 }
+                if let up = server.uptimeSeconds {
+                    server.uptimeSeconds = up / 60 * 60
+                }
+                payload.server = server
+            }
+            if var android = payload.android {
+                android.rxBps = android.rxBps.map {
+                    ($0 / 1024).rounded() * 1024 }
+                android.txBps = android.txBps.map {
+                    ($0 / 1024).rounded() * 1024 }
+                android.ageSeconds = nil
+                payload.android = android
+            }
+            if var network = payload.network {
+                network.rxBps = network.rxBps.map {
+                    ($0 / 1024).rounded() * 1024 }
+                network.txBps = network.txBps.map {
+                    ($0 / 1024).rounded() * 1024 }
+                // Cumulative byte counters change every
+                // poll and nothing displays them; keep the
+                // interface names/state only.
+                network.interfaces = network.interfaces?
+                    .mapValues {
+                        NetworkState.Interface(
+                            state: $0.state,
+                            rxBytes: nil, txBytes: nil)
+                    }
+                payload.network = network
+            }
+            // Assign only on change: every @Published set
+            // re-renders the whole home page, and cpu/rate
+            // jitter alone used to do it every 5 seconds.
+            var materialChange = false
+            if server != payload.server {
+                materialChange = server?.online
+                    != payload.server?.online
+                server = payload.server
+            }
+            if network != payload.network {
+                network = payload.network
+            }
+            if android != payload.android {
+                materialChange = materialChange
+                    || android?.online != payload.android?.online
+                    || android?.battery != payload.android?.battery
+                android = payload.android
+            }
+            let newReminders = payload.reminders ?? []
+            if reminders != newReminders {
+                reminders = newReminders
+            }
+            // Widget reloads spend a system budget and wake
+            // the extension; every 5s was burning both.
+            // Material change, at most every 5 minutes.
+            if materialChange,
+               Date().timeIntervalSince(lastWidgetReloadAt) > 300 {
+                lastWidgetReloadAt = Date()
+                WidgetCenter.shared.reloadAllTimelines()
+            }
         }
     }
 
     func fetchSettings() {
+        guard !settingsInFlight else { return }
+        settingsInFlight = true
         Task {
+            defer { settingsInFlight = false }
             guard let payload = await fetch(request("api/settings"),
                                             as: SettingsPayload.self)
             else { return }
@@ -459,7 +563,8 @@ final class HomeStore: ObservableObject {
             // A settings fetch that started before a bell tap
             // must not flip the switch back when it lands.
             if Date().timeIntervalSince(lastToggleAt) > 10 {
-                notificationsOn = payload.notifications != false
+                let on = payload.notifications != false
+                if notificationsOn != on { notificationsOn = on }
             }
             // Adopt the server channel (dispatch truth), but
             // a fetch that started before a picker tap must
@@ -467,7 +572,9 @@ final class HomeStore: ObservableObject {
             // legacy "auto"/missing value migrates to the
             // Bark default instead of leaving the picker
             // with nothing selected.
-            if let rules = payload.pushRules { pushRules = rules }
+            if let rules = payload.pushRules, pushRules != rules {
+                pushRules = rules
+            }
             if !switchingNotificationsMode,
                Date().timeIntervalSince(lastModeChangeAt) > 10 {
                 if let mode = payload.notificationsMode,
@@ -491,37 +598,49 @@ final class HomeStore: ObservableObject {
             // must not flip the layout back when it lands.
             if Date().timeIntervalSince(
                 lastHomeLayoutChangeAt) > 10 {
-                cards = payload.cards ?? [:]
+                let newCards = payload.cards ?? [:]
+                if cards != newCards { cards = newCards }
                 if let order = payload.cardsOrder {
                     let known = order.filter {
                         Self.homeCardKeys.contains($0) }
-                    cardsOrder = known + Self.homeCardKeys.filter {
+                    let merged = known + Self.homeCardKeys.filter {
                         !known.contains($0) }
+                    if cardsOrder != merged { cardsOrder = merged }
                 }
                 if let columns = payload.navColumns {
-                    navColumns = min(4, max(2, columns))
+                    let clamped = min(4, max(2, columns))
+                    if navColumns != clamped {
+                        navColumns = clamped
+                    }
                 }
                 // 网盘+相册 merged into 云空间: fold the two
                 // old nav paths into /tools/cloud/ so saved
                 // order/hidden choices carry over. Cloud is
                 // hidden only if both old entries were.
                 let rawHidden = payload.hiddenTools ?? []
-                hiddenTools = rawHidden.filter {
+                var newHidden = rawHidden.filter {
                     $0 != "/tools/drive/"
                         && $0 != "/tools/album/"
                         && $0 != "/tools/cloud/" }
                 if rawHidden.contains("/tools/cloud/")
                     || (rawHidden.contains("/tools/drive/")
                         && rawHidden.contains("/tools/album/")) {
-                    hiddenTools.append("/tools/cloud/")
+                    newHidden.append("/tools/cloud/")
+                }
+                if hiddenTools != newHidden {
+                    hiddenTools = newHidden
                 }
                 var seenOrder = Set<String>()
-                toolsOrder = (payload.toolsOrder ?? [])
+                let newOrder = (payload.toolsOrder ?? [])
                     .map { $0 == "/tools/drive/"
                         || $0 == "/tools/album/"
                         ? "/tools/cloud/" : $0 }
                     .filter { seenOrder.insert($0).inserted }
-                customTools = payload.customTools ?? []
+                if toolsOrder != newOrder { toolsOrder = newOrder }
+                let newCustom = payload.customTools ?? []
+                if customTools != newCustom {
+                    customTools = newCustom
+                }
             }
         }
     }
@@ -536,10 +655,13 @@ final class HomeStore: ObservableObject {
     /// Badge == unread, always. Called after every history
     /// change so the icon can never disagree with the list.
     func syncBadge() {
-        unreadCount = history.filter {
+        let count = history.filter {
             ($0.at ?? 0) > lastReadAt }.count
-        UIApplication.shared.applicationIconBadgeNumber =
-            unreadCount
+        if unreadCount != count { unreadCount = count }
+        if UIApplication.shared.applicationIconBadgeNumber
+            != count {
+            UIApplication.shared.applicationIconBadgeNumber = count
+        }
     }
 
     /// Opening the notification sheet reads everything in
@@ -551,11 +673,14 @@ final class HomeStore: ObservableObject {
     }
 
     func fetchHistory() {
+        guard !historyInFlight else { return }
+        historyInFlight = true
         Task {
+            defer { historyInFlight = false }
             guard let payload = await fetch(
                     request("api/push/history", authorized: true),
                     as: HistoryPayload.self) else {
-                historyFailed = true
+                if !historyFailed { historyFailed = true }
                 YangAPI.diag("notify_history_load_failed")
                 // Offline cache keeps the last list (and a
                 // truthful badge) instead of an empty page.
@@ -563,20 +688,27 @@ final class HomeStore: ObservableObject {
                 syncBadge()
                 return
             }
-            historyFailed = false
-            history = payload.items ?? []
-            saveHistoryCache()
+            if historyFailed { historyFailed = false }
+            let items = payload.items ?? []
+            let changed = items != history
+            if changed {
+                history = items
+                saveHistoryCache()
+            }
             if notificationsSheetOpen {
                 markNotificationsRead()
             } else {
                 syncBadge()
             }
-            WidgetCenter.shared.reloadTimelines(
-                ofKind: "YangWidget")
-            if let latest = history.first {
-                LiveActivityManager.shared.noteLatest(
-                    title: latest.title ?? "YANG",
-                    body: latest.body ?? "")
+            // No change, no widget wake-up (was: every fetch).
+            if changed {
+                WidgetCenter.shared.reloadTimelines(
+                    ofKind: "YangWidget")
+                if let latest = history.first {
+                    LiveActivityManager.shared.noteLatest(
+                        title: latest.title ?? "YANG",
+                        body: latest.body ?? "")
+                }
             }
         }
     }
@@ -592,7 +724,9 @@ final class HomeStore: ObservableObject {
             guard let payload = await fetch(
                     request("api/devices/status", authorized: true),
                     as: Payload.self) else { return }
-            androidPaired = payload.androidPaired
+            if androidPaired != payload.androidPaired {
+                androidPaired = payload.androidPaired
+            }
         }
     }
 
@@ -854,10 +988,12 @@ final class HomeStore: ObservableObject {
              "at": $0.at ?? 0, "source": $0.source ?? "",
              "url": $0.url ?? ""]
         }
-        if let data = try? JSONSerialization.data(
-            withJSONObject: rows) {
-            UserDefaults.standard.set(
-                data, forKey: "yang-notify-cache")
+        Task.detached(priority: .utility) {
+            if let data = try? JSONSerialization.data(
+                withJSONObject: rows) {
+                UserDefaults.standard.set(
+                    data, forKey: "yang-notify-cache")
+            }
         }
     }
 

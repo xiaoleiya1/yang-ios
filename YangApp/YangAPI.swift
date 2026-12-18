@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -148,8 +149,39 @@ enum YangAPI {
         return "操作失败，请稍后重试"
     }
 
+    /// In-flight GETs by URL (5.2): pollers and page
+    /// appearances routinely ask for the same endpoint in
+    /// the same second (capsule/history/settings/shares);
+    /// they now share one request instead of racing N.
+    private static let inflightLock = NSLock()
+    private static var inflight: [String: Task<Data, Error>] = [:]
+
     @discardableResult
     static func data(_ request: URLRequest) async throws -> Data {
+        let isGET = (request.httpMethod ?? "GET") == "GET"
+        if isGET, let url = request.url?.absoluteString {
+            inflightLock.lock()
+            if let existing = inflight[url] {
+                inflightLock.unlock()
+                return try await existing.value
+            }
+            let task = Task.detached(priority: .userInitiated) {
+                try await perform(request)
+            }
+            inflight[url] = task
+            inflightLock.unlock()
+            defer {
+                inflightLock.lock()
+                if inflight[url] == task { inflight[url] = nil }
+                inflightLock.unlock()
+            }
+            return try await task.value
+        }
+        return try await perform(request)
+    }
+
+    private static func perform(
+        _ request: URLRequest) async throws -> Data {
         // Idempotent GETs retry once on transport/5xx so a
         // transient blip never surfaces as a scary error;
         // writes never auto-retry here (callers own that).
@@ -199,8 +231,13 @@ enum YangAPI {
         let data = try await data(request(path, method: method,
                                           body: body,
                                           authorized: authorized))
-        return ((try? JSONSerialization.jsonObject(with: data))
-            as? [String: Any]) ?? [:]
+        // Parse off the caller's actor (usually main):
+        // big payloads (history, honor sync, sales) used
+        // to hitch scrolling while they decoded.
+        return await Task.detached(priority: .userInitiated) {
+            ((try? JSONSerialization.jsonObject(with: data))
+                as? [String: Any]) ?? [:]
+        }.value
     }
 
     static func decode<T: Decodable>(
@@ -210,7 +247,9 @@ enum YangAPI {
         let data = try await data(request(path, method: method,
                                           body: body,
                                           authorized: authorized))
-        return try JSONDecoder().decode(T.self, from: data)
+        return try await Task.detached(priority: .userInitiated) {
+            try JSONDecoder().decode(T.self, from: data)
+        }.value
     }
 
     // MARK: - Owner token
@@ -354,9 +393,13 @@ enum YangAPI {
         }
     }
 
+    private static let impact = UIImpactFeedbackGenerator(
+        style: .light)
+
     static func haptic() {
         // Always on (5.0: settings toggle removed).
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        impact.impactOccurred()
+        impact.prepare()
     }
 }
 
@@ -714,5 +757,111 @@ enum DiagLog {
         request.timeoutInterval = 30
         _ = try await YangAPI.data(request)
         return events.count
+    }
+}
+
+
+/// Small remote images (notification avatars, Android app
+/// icons): memory cache + ImageIO downsample to display
+/// size, decoded off the main thread. `AsyncImage` here
+/// re-downloaded and full-size-decoded on every list
+/// scroll pass (5.2).
+enum YangImageCache {
+    private static let memory: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 300
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+    private static let lock = NSLock()
+    private static var inflight: [String: Task<UIImage?, Never>] = [:]
+
+    static func image(url: URL, maxPixel: CGFloat = 160) async -> UIImage? {
+        let key = url.absoluteString + "|\(Int(maxPixel))"
+        if let hit = memory.object(forKey: key as NSString) {
+            return hit
+        }
+        lock.lock()
+        if let existing = inflight[key] {
+            lock.unlock()
+            return await existing.value
+        }
+        let task = Task<UIImage?, Never> {
+            // Owner token only ever goes to our own server;
+            // external avatar CDNs get a plain request.
+            let data: Data?
+            if url.host == YangAPI.base.host {
+                var request = YangAPI.request(url.absoluteString)
+                request.timeoutInterval = 15
+                data = try? await YangAPI.data(request)
+            } else {
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 15
+                data = try? await URLSession.shared
+                    .data(for: request).0
+            }
+            guard let data,
+                  let image = downsample(data, maxPixel: maxPixel)
+            else { return nil }
+            memory.setObject(
+                image, forKey: key as NSString,
+                cost: Int(image.size.width * image.size.height) * 4)
+            return image
+        }
+        inflight[key] = task
+        lock.unlock()
+        defer {
+            lock.lock()
+            if inflight[key] == task { inflight[key] = nil }
+            lock.unlock()
+        }
+        return await task.value
+    }
+
+    /// Decode at display size via ImageIO; never materialise
+    /// a multi-megapixel original for a 42pt avatar.
+    static func downsample(_ data: Data,
+                           maxPixel: CGFloat) -> UIImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+        ]
+        guard let source = CGImageSourceCreateWithData(
+                data as CFData, options as CFDictionary)
+        else { return UIImage(data: data) }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(
+                source, 0, thumbOptions as CFDictionary)
+        else { return UIImage(data: data) }
+        return UIImage(cgImage: cg)
+    }
+}
+
+/// Drop-in cached image for rows; placeholder while loading.
+struct YangRemoteImage<Placeholder: View>: View {
+    var url: URL?
+    var maxPixel: CGFloat = 160
+    @ViewBuilder var placeholder: () -> Placeholder
+    @State private var image: UIImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: url?.absoluteString) {
+            guard let url else { return }
+            image = await YangImageCache.image(
+                url: url, maxPixel: maxPixel)
+        }
     }
 }
