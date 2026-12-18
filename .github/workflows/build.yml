@@ -1,0 +1,45 @@
+name: Build IPA (unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip source
+        run: unzip -oq yang-ios-staging.zip && rm yang-ios-staging.zip
+      - name: Decode icons and inject widget token
+        env:
+          WIDGET_TOKEN: ${{ secrets.WIDGET_TOKEN }}
+        run: |
+          for f in $(find . -name '*.png.b64.part00'); do base=${f%.part00}; cat ${base}.part* > $base; done; find . -name '*.png.b64' | while read f; do base64 -d "$f" > "${f%.b64}"; rm "$f"; done
+          if [ -n "$WIDGET_TOKEN" ]; then sed -i '' "s/__WIDGET_TOKEN__/$WIDGET_TOKEN/" YangWidget/YangWidgets.swift; fi
+      - name: Install XcodeGen
+        run: |
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+          echo "/tmp/xcodegen-dist/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Generate project
+        working-directory: .
+        run: xcodegen generate
+      - name: Build (unsigned)
+        working-directory: .
+        run: |
+          xcodebuild -project YangApp.xcodeproj -scheme YangApp \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build
+      - name: Package IPA
+        working-directory: .
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/YangApp.app Payload/
+          zip -r YangApp-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YangApp-unsigned-ipa
+          path: YangApp-unsigned.ipa
