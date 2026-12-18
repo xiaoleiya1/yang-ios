@@ -63,6 +63,8 @@ struct ContentView: View {
                     AdminView(store: store) { route = .home }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
             .transition(.opacity)
             // Unified ongoing-task capsule: floats over every
             // page while something is in progress (backup /
