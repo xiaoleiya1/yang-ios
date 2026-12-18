@@ -214,17 +214,34 @@ struct YangBackground: View {
     // glass card. Radial gradients paint the same soft
     // wash for a fraction of the GPU cost.
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [YangTheme.background, YangTheme.backgroundMid,
-                         YangTheme.backgroundEnd],
-                startPoint: .topLeading, endPoint: .bottomTrailing)
-            blob(YangTheme.auroraSky, size: 620)
-                .offset(x: -120, y: -260)
-            blob(YangTheme.aurora.opacity(0.55), size: 560)
-                .offset(x: 140, y: 240)
-            blob(YangTheme.auroraWarm.opacity(0.7), size: 500)
-                .offset(x: -150, y: 320)
+        // CRITICAL layout rule: the blobs are 500-620pt
+        // circles. In a plain ZStack they set the stack's
+        // intrinsic size, so every page that put
+        // YangBackground() in a ZStack became ~620pt wide,
+        // centred on a ~400pt screen and cropped on BOTH
+        // sides (the all-pages overflow). GeometryReader
+        // pins this view to exactly the proposed size and
+        // the blobs are clipped inside it — the backdrop
+        // can never widen its parent again.
+        GeometryReader { geo in
+            ZStack {
+                LinearGradient(
+                    colors: [YangTheme.background,
+                             YangTheme.backgroundMid,
+                             YangTheme.backgroundEnd],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing)
+                blob(YangTheme.auroraSky, size: 620)
+                    .offset(x: -120, y: -260)
+                blob(YangTheme.aurora.opacity(0.55), size: 560)
+                    .offset(x: 140, y: 240)
+                blob(YangTheme.auroraWarm.opacity(0.7),
+                     size: 500)
+                    .offset(x: -150, y: 320)
+            }
+            .frame(width: geo.size.width,
+                   height: geo.size.height)
+            .clipped()
         }
         .ignoresSafeArea()
     }
