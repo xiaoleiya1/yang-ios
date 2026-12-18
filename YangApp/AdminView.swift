@@ -290,8 +290,7 @@ struct AdminView: View {
 
     /// Built-in nav pages, same paths HomeView routes on.
     private static let builtinNav: [(String, String, String)] = [
-        ("/tools/drive/", "网盘", "externaldrive.fill"),
-        ("/tools/album/", "相册", "photo.on.rectangle.angled"),
+        ("/tools/cloud/", "云空间", "icloud.fill"),
         ("/tools/remote/", "远程控制", "display"),
         ("/tools/honor/", "荣耀", "storefront.fill"),
         ("/tools/accounting/", "记账", "yensign.circle.fill"),

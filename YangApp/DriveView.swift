@@ -12,6 +12,10 @@ import Security
 /// / PDF / text / office text / archive list), download, share and
 /// direct links, recycle bin, encryption.
 struct DriveView: View {
+    /// Inside 云空间 the merged page owns the header; the
+    /// drive keeps only its slim action row (upload / layout
+    /// / sort) so no feature is lost in the merge.
+    var embedded = false
     var onBack: () -> Void
 
     @StateObject private var toast = ToastCenter()
@@ -178,74 +182,96 @@ struct DriveView: View {
         }
     }
 
+    @ViewBuilder
+    private var headerButtons: some View {
+    if unlocked == true {
+        YangGlassContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    YangAPI.haptic()
+                    showAddSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 17,
+                                      weight: .semibold))
+                        .foregroundStyle(YangTheme.text)
+                        .frame(width: 38, height: 38)
+                        .glassCapsule(
+                            tint: YangTheme.accent
+                                .opacity(0.16))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("上传")
+                .yangGlassID("add", in: glassNamespace)
+                Button {
+                    YangAPI.haptic()
+                    withAnimation(YangMotion.spring) {
+                        gridLayout.toggle()
+                    }
+                } label: {
+                    Image(systemName: gridLayout
+                          ? "list.bullet"
+                          : "square.grid.2x2")
+                        .font(.system(size: 14,
+                                      weight: .medium))
+                        .foregroundStyle(YangTheme.text)
+                        .frame(width: 38, height: 38)
+                        .glassCapsule()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(gridLayout
+                                    ? "切换列表排版"
+                                    : "切换网格排版")
+                .yangGlassID("layout", in: glassNamespace)
+                Menu {
+                    Picker("排序", selection: $sort) {
+                        Text("名称 ↑").tag("name-asc")
+                        Text("名称 ↓").tag("name-desc")
+                        Text("大小 ↑").tag("size-asc")
+                        Text("大小 ↓").tag("size-desc")
+                        Text("时间 ↑").tag("mtime-asc")
+                        Text("时间 ↓").tag("mtime-desc")
+                    }
+                    Divider()
+                    Button(selecting ? "取消选择" : "多选") {
+                        selecting.toggle()
+                        selected = []
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(YangTheme.text)
+                        .frame(width: 38, height: 38)
+                        .glassCapsule()
+                }
+                .accessibilityLabel("排序与选择")
+                .yangGlassID("sort", in: glassNamespace)
+            }
+        }
+    }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            NativePageHeader(title: trash ? "回收站" : "网盘",
-                             onBack: onBack) {
-                if unlocked == true {
-                    YangGlassContainer(spacing: 8) {
-                        HStack(spacing: 8) {
-                            Button {
-                                YangAPI.haptic()
-                                showAddSheet = true
-                            } label: {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 17,
-                                                  weight: .semibold))
-                                    .foregroundStyle(YangTheme.text)
-                                    .frame(width: 38, height: 38)
-                                    .glassCapsule(
-                                        tint: YangTheme.accent
-                                            .opacity(0.16))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("上传")
-                            .yangGlassID("add", in: glassNamespace)
-                            Button {
-                                YangAPI.haptic()
-                                withAnimation(YangMotion.spring) {
-                                    gridLayout.toggle()
-                                }
-                            } label: {
-                                Image(systemName: gridLayout
-                                      ? "list.bullet"
-                                      : "square.grid.2x2")
-                                    .font(.system(size: 14,
-                                                  weight: .medium))
-                                    .foregroundStyle(YangTheme.text)
-                                    .frame(width: 38, height: 38)
-                                    .glassCapsule()
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(gridLayout
-                                                ? "切换列表排版"
-                                                : "切换网格排版")
-                            .yangGlassID("layout", in: glassNamespace)
-                            Menu {
-                                Picker("排序", selection: $sort) {
-                                    Text("名称 ↑").tag("name-asc")
-                                    Text("名称 ↓").tag("name-desc")
-                                    Text("大小 ↑").tag("size-asc")
-                                    Text("大小 ↓").tag("size-desc")
-                                    Text("时间 ↑").tag("mtime-asc")
-                                    Text("时间 ↓").tag("mtime-desc")
-                                }
-                                Divider()
-                                Button(selecting ? "取消选择" : "多选") {
-                                    selecting.toggle()
-                                    selected = []
-                                }
-                            } label: {
-                                Image(systemName: "arrow.up.arrow.down")
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(YangTheme.text)
-                                    .frame(width: 38, height: 38)
-                                    .glassCapsule()
-                            }
-                            .accessibilityLabel("排序与选择")
-                            .yangGlassID("sort", in: glassNamespace)
-                        }
+            if embedded {
+                HStack(spacing: 8) {
+                    if trash {
+                        Label("回收站", systemImage: "trash")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(YangTheme.text)
                     }
+                    Spacer(minLength: 0)
+                    headerButtons
+                }
+                .padding(.horizontal, YangLayout.margin)
+                .padding(.bottom, 10)
+                .frame(maxWidth: 900)
+                .frame(maxWidth: .infinity)
+            } else {
+                NativePageHeader(
+                    title: trash ? "回收站" : "网盘",
+                    onBack: onBack) {
+                    headerButtons
                 }
             }
             Group {

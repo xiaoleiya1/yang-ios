@@ -95,6 +95,8 @@ enum AlbumThumbCache {
 }
 
 struct AlbumView: View {
+    /// Inside 云空间 the merged page owns the header.
+    var embedded = false
     var onBack: () -> Void
 
     @StateObject private var toast = ToastCenter()
@@ -115,7 +117,9 @@ struct AlbumView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            NativePageHeader(title: "相册", onBack: onBack)
+            if !embedded {
+                NativePageHeader(title: "相册", onBack: onBack)
+            }
             Group {
                 if unlocked == nil {
                     Spacer()
@@ -182,12 +186,42 @@ struct AlbumView: View {
         }
     }
 
+    /// 云端 / 本机 as two small glass capsules — a second
+    /// full-width segmented bar under 云空间's would stack
+    /// two heavy controls; this stays a quiet sub-switch.
     private var tabPicker: some View {
-        Picker("", selection: $tab) {
-            Text("云端").tag("cloud")
-            Text("本机").tag("local")
+        HStack(spacing: 8) {
+            sourceCapsule("cloud", "云端", "icloud.fill")
+            sourceCapsule("local", "本机", "iphone")
+            Spacer(minLength: 0)
         }
-        .pickerStyle(.segmented)
+    }
+
+    private func sourceCapsule(_ value: String, _ title: String,
+                               _ symbol: String) -> some View {
+        let selected = tab == value
+        return Button {
+            guard !selected else { return }
+            YangAPI.haptic()
+            withAnimation(YangMotion.spring) { tab = value }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 13, weight: .medium))
+                Text(title)
+                    .font(.subheadline.weight(
+                        selected ? .semibold : .regular))
+            }
+            .foregroundStyle(selected ? YangTheme.text
+                                      : YangTheme.secondary)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .glassCapsule(tint: selected
+                          ? YangTheme.accent.opacity(0.18) : nil)
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     /// Bottom-right manual backup entry, like the reference

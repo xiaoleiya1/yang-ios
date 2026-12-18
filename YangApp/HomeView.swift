@@ -9,8 +9,7 @@ import CoreLocation
 struct HomeView: View {
     @ObservedObject var store: HomeStore
     var onOpenRemote: () -> Void
-    var onOpenDrive: () -> Void
-    var onOpenAlbum: () -> Void
+    var onOpenCloud: (CloudTab) -> Void
     var onOpenHonor: () -> Void
     var onOpenAccounting: () -> Void
     var onOpenNotifications: () -> Void
@@ -278,8 +277,11 @@ struct HomeView: View {
                 .contentShape(Capsule())
                 .onTapGesture {
                     if let task = ongoing.top {
-                        if task.route == "drive" { onOpenDrive() }
-                        else if task.route == "album" { onOpenAlbum() }
+                        if task.route == "drive" {
+                            onOpenCloud(.files)
+                        } else if task.route == "album" {
+                            onOpenCloud(.album)
+                        }
                         else { onOpenRemote() }
                     } else if nearestCard == .notifications {
                         onOpenNotifications()
@@ -759,12 +761,13 @@ struct HomeView: View {
 
     private var homeTools: [HomeTool] {
         var tools = [
-            HomeTool(name: "网盘",
-                     symbol: "externaldrive.fill",
-                     path: "/tools/drive/", action: onOpenDrive),
-            HomeTool(name: "相册",
-                     symbol: "photo.on.rectangle.angled",
-                     path: "/tools/album/", action: onOpenAlbum),
+            HomeTool(name: "云空间",
+                     symbol: "icloud.fill",
+                     path: "/tools/cloud/",
+                     action: { onOpenCloud(
+                         CloudTab(rawValue: UserDefaults.standard
+                             .string(forKey: "yang-cloud-tab")
+                             ?? "") ?? .album) }),
             HomeTool(name: "远程控制",
                      symbol: "display",
                      path: "/tools/remote/", action: onOpenRemote),

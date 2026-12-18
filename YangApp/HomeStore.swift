@@ -410,8 +410,26 @@ final class HomeStore: ObservableObject {
                 if let columns = payload.navColumns {
                     navColumns = min(4, max(2, columns))
                 }
-                hiddenTools = payload.hiddenTools ?? []
-                toolsOrder = payload.toolsOrder ?? []
+                // 网盘+相册 merged into 云空间: fold the two
+                // old nav paths into /tools/cloud/ so saved
+                // order/hidden choices carry over. Cloud is
+                // hidden only if both old entries were.
+                let rawHidden = payload.hiddenTools ?? []
+                hiddenTools = rawHidden.filter {
+                    $0 != "/tools/drive/"
+                        && $0 != "/tools/album/"
+                        && $0 != "/tools/cloud/" }
+                if rawHidden.contains("/tools/cloud/")
+                    || (rawHidden.contains("/tools/drive/")
+                        && rawHidden.contains("/tools/album/")) {
+                    hiddenTools.append("/tools/cloud/")
+                }
+                var seenOrder = Set<String>()
+                toolsOrder = (payload.toolsOrder ?? [])
+                    .map { $0 == "/tools/drive/"
+                        || $0 == "/tools/album/"
+                        ? "/tools/cloud/" : $0 }
+                    .filter { seenOrder.insert($0).inserted }
                 customTools = payload.customTools ?? []
             }
         }

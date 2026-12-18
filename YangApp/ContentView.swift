@@ -25,8 +25,7 @@ struct ContentView: View {
         case home
         case notifications
         case remote
-        case drive
-        case album
+        case cloud(CloudTab)
         case honor
         case accounting
         case admin
@@ -46,8 +45,7 @@ struct ContentView: View {
                     HomeView(
                         store: store,
                         onOpenRemote: { route = .remote },
-                        onOpenDrive: { route = .drive },
-                        onOpenAlbum: { route = .album },
+                        onOpenCloud: { route = .cloud($0) },
                         onOpenHonor: { route = .honor },
                         onOpenAccounting: { route = .accounting },
                         onOpenNotifications: { route = .notifications },
@@ -56,10 +54,11 @@ struct ContentView: View {
                     NotificationsView(store: store) { route = .home }
                 case .remote:
                     RemoteView { route = .home }
-                case .drive:
-                    DriveView { route = .home }
-                case .album:
-                    AlbumView { route = .home }
+                case .cloud(let tab):
+                    CloudView(initialTab: tab) {
+                        route = .home
+                    }
+                    .id(tab)
                 case .honor:
                     HonorView { route = .home }
                 case .accounting:
@@ -87,9 +86,9 @@ struct ContentView: View {
                     OngoingCapsule(task: task,
                                    count: ongoing.tasks.count) {
                         route = task.route == "album"
-                            ? .album
+                            ? .cloud(.album)
                             : task.route == "drive"
-                                ? .drive : .remote
+                                ? .cloud(.files) : .remote
                     }
                     Spacer()
                 }
@@ -160,8 +159,10 @@ struct ContentView: View {
                 NotificationCenter.default.post(
                     name: .yangHomeCard, object: url.host)
             case "remote": route = .remote
-            case "drive": route = .drive
-            case "album": route = .album
+            case "drive", "files": route = .cloud(.files)
+            case "album": route = .cloud(.album)
+            case "cloud": route = .cloud(
+                url.path == "/album" ? .album : .files)
             case "honor": route = .honor
             case "accounting":
                 if url.path == "/add" {
@@ -204,9 +205,11 @@ struct ContentView: View {
         case "/tools/remote/", "/tools/remote":
             route = .remote
         case "/tools/drive/", "/tools/drive":
-            route = .drive
+            route = .cloud(.files)
         case "/tools/album/", "/tools/album":
-            route = .album
+            route = .cloud(.album)
+        case "/tools/cloud/", "/tools/cloud":
+            route = .cloud(.album)
         case "/tools/honor/", "/tools/honor":
             route = .honor
         case "/tools/accounting/", "/tools/accounting":
