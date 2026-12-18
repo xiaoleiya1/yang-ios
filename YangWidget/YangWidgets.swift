@@ -32,7 +32,7 @@ enum WidgetKey {
             url: URL(string: "https://113.44.75.227" + path)!)
         request.setValue("Bearer " + token,
                          forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 10
+        request.timeoutInterval = 5
         return request
     }
 }
@@ -355,7 +355,7 @@ struct WeatherProvider: AppIntentTimelineProvider {
         let url = URL(string:
             "https://api.open-meteo.com/v1/forecast?latitude=\(location.lat)&longitude=\(location.lng)&current=temperature_2m,weather_code&timezone=auto")!
         var request = URLRequest(url: url)
-        request.timeoutInterval = 10
+        request.timeoutInterval = 5
         if let (data, response) = try? await URLSession.shared.data(
                 for: request),
            (response as? HTTPURLResponse)?.statusCode == 200,
@@ -703,7 +703,7 @@ struct ServerProvider: AppIntentTimelineProvider {
     private func fetch(style: ServerStyle) async -> ServerEntry {
         var request = URLRequest(
             url: URL(string: "https://113.44.75.227/api/capsule")!)
-        request.timeoutInterval = 10
+        request.timeoutInterval = 5
         // online stays nil on fetch failure: a widget that
         // cannot reach the server has not proven it offline.
         var entry = ServerEntry(date: Date(), style: style)
@@ -831,7 +831,7 @@ struct GreetingProvider: TimelineProvider {
         var entry = GreetingEntry(date: Date(), place: loc.place,
                                   temp: loc.temp, code: loc.code)
         let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(loc.lat)&longitude=\(loc.lng)&current=temperature_2m,weather_code&timezone=auto")!
-        var req = URLRequest(url: url); req.timeoutInterval = 10
+        var req = URLRequest(url: url); req.timeoutInterval = 5
         if let (data, resp) = try? await URLSession.shared.data(for: req),
            (resp as? HTTPURLResponse)?.statusCode == 200,
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -974,7 +974,7 @@ struct AndroidProvider: TimelineProvider {
         var entry = AndroidEntry(date: Date())
         var request = URLRequest(
             url: URL(string: "https://113.44.75.227/api/capsule")!)
-        request.timeoutInterval = 10
+        request.timeoutInterval = 5
         if let (data, response) = try? await URLSession.shared.data(
                 for: request),
            (response as? HTTPURLResponse)?.statusCode == 200,

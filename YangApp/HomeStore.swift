@@ -386,6 +386,7 @@ final class HomeStore: ObservableObject {
             server = payload.server
             network = payload.network
             android = payload.android
+            WidgetCenter.shared.reloadAllTimelines()
             reminders = payload.reminders ?? []
         }
     }

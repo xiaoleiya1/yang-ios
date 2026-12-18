@@ -27,6 +27,8 @@ struct AdminView: View {
     @State private var showPasswordSheet = false
     /// nil = closed; .add / .edit(custom) for the nav sheet.
     @State private var navSheet: NavSheetKind?
+    @State private var apiResults: [String: String] = [:]
+    @State private var apiChecking = false
 
     private enum NavSheetKind: Identifiable {
         case add
@@ -52,6 +54,7 @@ struct AdminView: View {
                         securityGroup
                         pushGroup
                         homeGroup
+                        apiGroup
                     }
                     .padding(.horizontal, YangLayout.margin)
                     .padding(.top, 2)
@@ -142,6 +145,152 @@ struct AdminView: View {
             trailing()
         }
         .padding(.vertical, 11)
+    }
+
+    // MARK: - API 介绍 + 一键体检
+
+    private struct APIItem: Identifiable {
+        var path: String
+        var name: String
+        var purpose: String
+        var id: String { path }
+    }
+
+    private static let apiItems: [APIItem] = [
+        .init(path: "/api/health", name: "健康检查",
+              purpose: "服务器接口是否活着"),
+        .init(path: "/api/capsule", name: "首页状态",
+              purpose: "服务器、网络、安卓备用机状态汇总"),
+        .init(path: "/api/settings", name: "系统设置",
+              purpose: "通知方式、首页布局、推送规则"),
+        .init(path: "/api/push/history", name: "通知记录",
+              purpose: "转发到 iPhone 的通知历史"),
+        .init(path: "/api/android/status", name: "安卓状态",
+              purpose: "备用机电量、屏幕、网络上报"),
+        .init(path: "/api/android/config", name: "安卓配置",
+              purpose: "通知转发开关、模板、过滤规则"),
+        .init(path: "/api/honor/stats", name: "荣耀知识库",
+              purpose: "知识库条目与分类统计"),
+        .init(path: "/api/remote/shares", name: "远程分享",
+              purpose: "远程观看分享链接列表"),
+        .init(path: "/api/update/ios", name: "iOS 更新",
+              purpose: "软件内更新通道版本"),
+        .init(path: "/api/update/android-controller",
+              name: "安卓更新", purpose: "安卓被控端更新通道"),
+        .init(path: "/api/update/windows", name: "Windows 更新",
+              purpose: "电脑客户端更新通道"),
+        .init(path: "/bark/ping", name: "Bark 推送",
+              purpose: "锁屏推送服务是否可用"),
+        .init(path: "/tools/drive/api/list?parent=root",
+              name: "云空间文件", purpose: "网盘文件列表"),
+    ]
+
+    private var apiGroup: some View {
+        group(id: "api", icon: "list.bullet.rectangle",
+              title: "API 介绍",
+              summary: apiResults.isEmpty
+                  ? "\(Self.apiItems.count) 个接口"
+                  : "已体检") {
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    Task { await checkAllAPIs() }
+                } label: {
+                    HStack(spacing: 8) {
+                        if apiChecking {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "stethoscope")
+                        }
+                        Text(apiChecking ? "体检中…"
+                             : "一键体检全部 API")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        if !apiResults.isEmpty {
+                            Text(apiSummary)
+                                .font(.caption)
+                                .foregroundStyle(
+                                    YangTheme.secondary)
+                        }
+                    }
+                    .foregroundStyle(YangTheme.accent)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(apiChecking)
+                ForEach(Array(Self.apiItems.enumerated()),
+                        id: \.element.id) { index, item in
+                    YangRowDivider()
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text(item.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(YangTheme.text)
+                            Spacer(minLength: 8)
+                            Text(apiResults[item.path] ?? "未测")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(
+                                    apiResults[item.path]?
+                                        .hasPrefix("正常") == true
+                                        ? YangTheme.accent
+                                        : YangTheme.secondary)
+                                .monospacedDigit()
+                        }
+                        Text(item.path)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(YangTheme.secondary)
+                            .lineLimit(1)
+                        Text(item.purpose)
+                            .font(.caption)
+                            .foregroundStyle(YangTheme.secondary)
+                    }
+                    .padding(.vertical, 9)
+                }
+            }
+        }
+    }
+
+    private var apiSummary: String {
+        let ok = apiResults.values
+            .filter { $0.hasPrefix("正常") }.count
+        return "\(ok)/\(Self.apiItems.count) 正常"
+    }
+
+    /// GET-only health sweep: status + latency per API,
+    /// nothing written, nothing sent.
+    private func checkAllAPIs() async {
+        apiChecking = true
+        apiResults = [:]
+        await withTaskGroup(of: (String, String).self) { group in
+            for item in Self.apiItems {
+                group.addTask {
+                    let start = Date()
+                    var request = YangAPI.request(
+                        item.path, authorized: true)
+                    request.timeoutInterval = 10
+                    do {
+                        let (_, response) = try await URLSession
+                            .shared.data(for: request)
+                        let ms = Int(Date()
+                            .timeIntervalSince(start) * 1000)
+                        let code = (response
+                            as? HTTPURLResponse)?.statusCode ?? 0
+                        return (item.path, code == 200
+                                ? "正常 · \(ms)ms"
+                                : "异常 \(code) · \(ms)ms")
+                    } catch {
+                        let ms = Int(Date()
+                            .timeIntervalSince(start) * 1000)
+                        return (item.path, "不通 · \(ms)ms")
+                    }
+                }
+            }
+            for await (path, result) in group {
+                apiResults[path] = result
+            }
+        }
+        apiChecking = false
+        YangAPI.haptic()
     }
 
     // MARK: - 安全 (exactly three items)

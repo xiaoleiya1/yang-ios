@@ -105,7 +105,7 @@ struct Provider: AppIntentTimelineProvider {
         var request = URLRequest(url: URL(
             string: "https://113.44.75.227/api/push/history")!)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 10
+        request.timeoutInterval = 4
         URLSession.shared.dataTask(with: request) { data, response, _ in
             var items: [NotifyItem] = []
             var total = 0
@@ -150,14 +150,14 @@ struct Provider: AppIntentTimelineProvider {
         var result = items
         let group = DispatchGroup()
         let lock = NSLock()
-        for (index, item) in items.prefix(8).enumerated() {
+        for (index, item) in items.prefix(3).enumerated() {
             guard let icon = item.icon, let url = URL(string: icon),
                   url.scheme == "https" || url.scheme == "http" else {
                 continue
             }
             group.enter()
             var request = URLRequest(url: url)
-            request.timeoutInterval = 5
+            request.timeoutInterval = 3
             URLSession.shared.dataTask(with: request) { data, response, _ in
                 defer { group.leave() }
                 guard let data, data.count <= 512 * 1024,
@@ -378,16 +378,6 @@ struct WidgetGlassBackground: View {
                 colors: [YangTheme.background, YangTheme.backgroundMid,
                          YangTheme.backgroundEnd],
                 startPoint: .topLeading, endPoint: .bottomTrailing)
-            Circle()
-                .fill(YangTheme.auroraSky)
-                .frame(width: 190, height: 190)
-                .blur(radius: 45)
-                .offset(x: -70, y: -80)
-            Circle()
-                .fill(YangTheme.auroraWarm.opacity(0.7))
-                .frame(width: 170, height: 170)
-                .blur(radius: 50)
-                .offset(x: 90, y: 90)
             // Soft top light, like a glass edge catching the
             // sun. Light mode only: in dark it read as a
             // gray wash over the top half.
@@ -422,7 +412,13 @@ extension View {
     /// clips at the container edge, so a shadow would flatten
     /// into a gray band).
     func widgetGlassCard(radius: CGFloat = YangLayout.radiusRow) -> some View {
-        glassCard(radius: radius)
+        // NEVER glassEffect in a widget: the iOS 26 liquid
+        // glass material snapshots blank/redacted on the
+        // home screen (2026-12-18). Flat fill only.
+        background(
+            RoundedRectangle(cornerRadius: radius,
+                             style: .continuous)
+                .fill(YangTheme.cardFill))
     }
 }
 
