@@ -204,6 +204,20 @@ struct DriveView: View {
                             .yangGlassID("add", in: glassNamespace)
                             Button {
                                 YangAPI.haptic()
+                                showStorage = true
+                            } label: {
+                                Image(systemName: "externaldrive.fill")
+                                    .font(.system(size: 14,
+                                                  weight: .medium))
+                                    .foregroundStyle(YangTheme.text)
+                                    .frame(width: 38, height: 38)
+                                    .glassCapsule()
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("备份存储设置")
+                            .yangGlassID("storage", in: glassNamespace)
+                            Button {
+                                YangAPI.haptic()
                                 withAnimation(YangMotion.spring) {
                                     gridLayout.toggle()
                                 }
@@ -547,12 +561,6 @@ struct DriveView: View {
                 .glassCapsule(interactive: false)
                 .padding(.horizontal, YangLayout.margin)
                 .padding(.bottom, 12)
-            }
-
-            if !trash && search.isEmpty && crumbs.count == 1 {
-                StorageEntryRow(compact: true) { showStorage = true }
-                    .padding(.horizontal, YangLayout.margin)
-                    .padding(.bottom, 12)
             }
 
             if !trash && search.isEmpty && crumbs.count > 1 {

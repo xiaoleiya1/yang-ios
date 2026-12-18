@@ -46,6 +46,13 @@ final class HomeStore: ObservableObject {
         }
         var online: Bool?
         var interfaces: [String: Interface]?
+        var rxBps: Double?
+        var txBps: Double?
+        enum CodingKeys: String, CodingKey {
+            case online, interfaces
+            case rxBps = "rx_bps"
+            case txBps = "tx_bps"
+        }
     }
 
     struct Reminder: Decodable, Identifiable {
@@ -249,7 +256,7 @@ final class HomeStore: ObservableObject {
         startLocation()
         // Server state is cheap and the card should feel live;
         // history also refreshes instantly on new pushes below.
-        timers.append(Timer.scheduledTimer(withTimeInterval: 20,
+        timers.append(Timer.scheduledTimer(withTimeInterval: 5,
                                            repeats: true) { [weak self] _ in
             Task { @MainActor in self?.fetchCapsule() }
         })

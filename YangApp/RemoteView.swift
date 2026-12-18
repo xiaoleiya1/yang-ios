@@ -523,6 +523,8 @@ private struct RemoteViewer: View {
     /// "connecting" screen says what to check instead of
     /// spinning silently.
     @State private var showSlowHint = false
+    @State private var viewOnly = false
+    @State private var showADBGuide = false
 
     // Picture zoom (pinch / magnify button), local only.
     @State private var zoomScale: CGFloat = 1
@@ -558,13 +560,10 @@ private struct RemoteViewer: View {
         ZStack {
             screen
             VStack(spacing: 0) {
-                topCapsule
+                if !isAndroid { topCapsule }
                 Spacer(minLength: 0)
                 if showKeyboard, !isAndroid {
                     keyboardPanel
-                }
-                if isAndroid {
-                    androidNav.padding(.bottom, 6)
                 }
             }
             .padding(.top, 6)
@@ -584,6 +583,7 @@ private struct RemoteViewer: View {
             }
             longPressDragging = false
         }
+        .alert("观看模式", isPresented: $showADBGuide) { Button("知道了", role: .cancel) {} } message: { Text("当前没有控制权限，只能观看。在安卓端打开 YANG，点 ADB 配对完成无线调试配对后即可操作。") }
         .alert("设置锁屏密码？", isPresented: $showLockGuide) {
             Button("暂不", role: .cancel) {}
             Button("同意设置") { showLockSecret = true }
@@ -600,6 +600,7 @@ private struct RemoteViewer: View {
             .presentationDetents([.medium])
             .yangThemeScheme()
         }
+        .task { await checkControl() }
         .onChange(of: session.connected?.id) { _ in
             // Per-session state: typed-text diff, sticky
             // modifiers, zoom, cursor, and the display-size
@@ -769,6 +770,12 @@ private struct RemoteViewer: View {
             height: min(maxY, max(-maxY, offset.height)))
     }
 
+    private func checkControl() async {
+        guard isAndroid || connectingIsAndroid else { return }
+        if let o = try? await YangAPI.json("/api/agent/status?limit=1", authorized: true) {
+            viewOnly = (o["ws_connected"] as? Bool ?? o["wsConnected"] as? Bool) != true
+        }
+    }
     /// Unlock the Android with the stored lock secret, via
     /// the agent channel — part of remote control itself.
     private func unlockAndroid() {
@@ -937,8 +944,9 @@ private struct RemoteViewer: View {
                             .combined(with: .opacity))
                 } else {
                     sideHandle
+                        .padding(.top, geo.size.height * 0.18)
                         .frame(maxHeight: .infinity,
-                               alignment: .center)
+                               alignment: .top)
                         .transition(.opacity)
                 }
             }
@@ -995,6 +1003,21 @@ private struct RemoteViewer: View {
             // Android back/home/recents live in the bottom
             // capsule and unlock in the top one; the panel
             // keeps only what no capsule covers.
+            if isAndroid {
+                if viewOnly {
+                    Text("观看模式 · 无控制权限")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    chromeButton("wrench.and.screwdriver", "打开 ADB 配对") {
+                        showADBGuide = true
+                    }
+                }
+                chromeButton("chevron.left", "返回") { session.global("back"); scheduleSideChromeHide() }
+                chromeButton("house", "主页") { session.global("home"); scheduleSideChromeHide() }
+                chromeButton("square", "最近任务") { session.global("recents"); scheduleSideChromeHide() }
+                chromeButton("lock.open", "解锁") { unlockAndroid(); scheduleSideChromeHide() }
+                chromeButton(zoomScale > 1.01 ? "magnifyingglass.circle.fill" : "magnifyingglass", zoomScale > 1.01 ? "还原画面" : "放大画面") { toggleZoom(); scheduleSideChromeHide() }
+            }
             chromeButton("xmark", "断开", tint: .red) {
                 sideChromeHideTask?.cancel()
                 showSideChrome = false

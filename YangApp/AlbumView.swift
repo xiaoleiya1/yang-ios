@@ -316,9 +316,9 @@ struct AlbumView: View {
                             LazyVGrid(
                                 columns: Array(
                                     repeating: GridItem(
-                                        .flexible(), spacing: 2),
-                                    count: 3),
-                                spacing: 2) {
+                                        .flexible(), spacing: 6),
+                                    count: 4),
+                                spacing: 6) {
                                 ForEach(section.items) { item in
                                     AlbumCell(item: item)
                                         .onTapGesture {
@@ -492,8 +492,10 @@ private struct AlbumCell: View {
             }
         }
         .aspectRatio(1, contentMode: .fit)
-        .clipped()
-        .contentShape(Rectangle())
+        .clipShape(RoundedRectangle(
+            cornerRadius: 12, style: .continuous))
+        .contentShape(RoundedRectangle(
+            cornerRadius: 12, style: .continuous))
         .task(id: item.id) {
             image = await AlbumThumbCache.image(for: item)
         }
@@ -858,9 +860,9 @@ private struct LocalAlbumView: View {
                                 LazyVGrid(
                                     columns: Array(
                                         repeating: GridItem(
-                                            .flexible(), spacing: 2),
-                                        count: 3),
-                                    spacing: 2) {
+                                            .flexible(), spacing: 6),
+                                        count: 4),
+                                    spacing: 6) {
                                     ForEach(section.assets,
                                             id: \.localIdentifier) {
                                         asset in
@@ -976,8 +978,10 @@ private struct LocalCell: View {
             .padding(5)
         }
         .aspectRatio(1, contentMode: .fit)
-        .clipped()
-        .contentShape(Rectangle())
+        .clipShape(RoundedRectangle(
+            cornerRadius: 12, style: .continuous))
+        .contentShape(RoundedRectangle(
+            cornerRadius: 12, style: .continuous))
         .task(id: asset.localIdentifier) {
             let options = PHImageRequestOptions()
             options.isNetworkAccessAllowed = true

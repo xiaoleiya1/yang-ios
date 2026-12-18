@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import CoreLocation
 
 /// Native home screen: capsule + reminder on top, swipeable
 /// glass card, tools below — every tool opens a native page.
@@ -41,6 +42,10 @@ struct HomeView: View {
     @State private var pendingCardAt = Date.distantPast
     /// Morph identity: header capsules blend in their container.
     @State private var browserURL: BrowserURL?
+    @State private var expandedCard: Card?
+    @State private var districtText = ""
+    @State private var powerAction: String?
+    @State private var powerMessage = ""
     @Namespace private var headerGlass
     /// Day/night preference (自动/浅色/深色), cycled by the
     /// header theme button; ContentView applies it app-wide.
@@ -52,7 +57,8 @@ struct HomeView: View {
         YangThemeMode(rawValue: themeModeRaw) ?? .auto
     }
 
-    private enum Card: String, CaseIterable {
+    private enum Card: String, CaseIterable, Identifiable {
+        var id: String { rawValue }
         case greeting, notifications, weather, sunset, server
         var label: String {
             switch self {
@@ -113,6 +119,20 @@ struct HomeView: View {
         }
         .scrollIndicators(.hidden)
         .inAppBrowser($browserURL)
+        .sheet(item: $expandedCard) { card in expandedSheet(card) }
+        .confirmationDialog(powerAction == "restart" ? "重启服务器？" : "关机服务器？",
+                            isPresented: Binding(get: { powerAction != nil },
+                                                 set: { if !$0 { powerAction = nil } }),
+                            titleVisibility: .visible) {
+            Button(powerAction == "restart" ? "重启" : "关机", role: .destructive) {
+                if let action = powerAction { Task { await runPower(action) } }
+            }
+            Button("取消", role: .cancel) { powerAction = nil }
+        } message: { Text("60 秒后执行，期间服务会中断。") }
+        .alert("服务器", isPresented: Binding(get: { !powerMessage.isEmpty },
+                                              set: { if !$0 { powerMessage = "" } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(powerMessage) }
         // A horizontal card swipe must not also scroll the page.
         .scrollDisabled(isPaging)
         .refreshable { store.refreshAll() }
@@ -441,12 +461,21 @@ struct HomeView: View {
 
     @ViewBuilder
     private func cardView(_ card: Card) -> some View {
+        Group {
         switch card {
         case .greeting: greetingCard
         case .notifications: notificationsCard
         case .weather: weatherCard
         case .sunset: sunsetCard
         case .server: serverCard
+        }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: YangLayout.radiusHero))
+        .onTapGesture {
+            if card != .notifications {
+                haptic(); expandedCard = card
+                if card == .greeting || card == .weather { loadDistrict() }
+            }
         }
     }
 
@@ -462,7 +491,7 @@ struct HomeView: View {
     }
 
     private var greetingCard: some View {
-        cardShell {
+        cardShell(interactive: true) {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let now = context.date
                 VStack(alignment: .leading, spacing: 6) {
@@ -539,7 +568,7 @@ struct HomeView: View {
     }
 
     private var weatherCard: some View {
-        cardShell {
+        cardShell(interactive: true) {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(store.weather.map {
@@ -566,7 +595,7 @@ struct HomeView: View {
     }
 
     private var sunsetCard: some View {
-        cardShell {
+        cardShell(interactive: true) {
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 let times = store.sunTimes
                 HStack(alignment: .center, spacing: 12) {
@@ -656,7 +685,7 @@ struct HomeView: View {
     }
 
     private var serverCard: some View {
-        cardShell {
+        cardShell(interactive: true) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Circle()
@@ -719,11 +748,157 @@ struct HomeView: View {
         let rx = interfaces.values.reduce(0) { $0 + ($1.rxBytes ?? 0) }
         let tx = interfaces.values.reduce(0) { $0 + ($1.txBytes ?? 0) }
         var text = (store.network?.online == true ? "网络正常" : "网络异常")
-            + " · 下载 \(Self.bytesText(rx)) · 上传 \(Self.bytesText(tx))"
+            + " · ↓ \(Self.rateText(store.network?.rxBps)) · ↑ \(Self.rateText(store.network?.txBps))"
         if let load = store.server?.load1 {
             text += " · 负载 \(String(format: "%.2f", load))"
         }
         return text
+    }
+
+
+    // MARK: - Expanded cards
+
+    private func loadDistrict() {
+        guard let coordinate = store.coordinate else { return }
+        CLGeocoder().reverseGeocodeLocation(
+            CLLocation(latitude: coordinate.latitude,
+                       longitude: coordinate.longitude)) { placemarks, _ in
+            let mark = placemarks?.first
+            let parts = [mark?.administrativeArea, mark?.locality,
+                         mark?.subLocality, mark?.thoroughfare]
+                .compactMap { $0 }.filter { !$0.isEmpty }
+            DispatchQueue.main.async {
+                districtText = parts.joined(separator: " · ")
+            }
+        }
+    }
+
+    private func runPower(_ action: String) async {
+        powerAction = nil
+        guard await FaceAuth.authenticate(
+            reason: action == "restart" ? "重启服务器" : "关机服务器")
+        else { powerMessage = "Face ID 验证未通过"; return }
+        do {
+            _ = try await YangAPI.json("/api/server/power", method: "POST",
+                body: ["action": action, "confirm": true], authorized: true)
+            powerMessage = action == "restart"
+                ? "已安排重启，60 秒后执行" : "已安排关机，60 秒后执行"
+        } catch { powerMessage = YangAPI.friendly(error) }
+    }
+
+    @ViewBuilder
+    private func expandedSheet(_ card: Card) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack {
+                    Text(card.label).font(.title2.weight(.semibold))
+                    Spacer()
+                    Button { expandedCard = nil } label: {
+                        Image(systemName: "xmark")
+                            .frame(width: 36, height: 36).glassCapsule()
+                    }.buttonStyle(.plain)
+                }.foregroundStyle(YangTheme.text)
+                switch card {
+                case .greeting, .weather:
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(Self.greeting(context.date))
+                                .foregroundStyle(YangTheme.secondary)
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(Self.timeText(context.date))
+                                    .font(.system(size: 64, weight: .semibold, design: .rounded))
+                                    .monospacedDigit()
+                                Text(Self.secondsText(context.date))
+                                    .font(.title3).foregroundStyle(YangTheme.secondary)
+                            }.foregroundStyle(YangTheme.text)
+                            Text(Self.dateText(context.date))
+                                .foregroundStyle(YangTheme.secondary)
+                            dayProgress(context.date)
+                        }
+                    }
+                    HStack(spacing: 14) {
+                        Image(systemName: store.weather?.symbol ?? "cloud.fill")
+                            .font(.system(size: 44)).symbolRenderingMode(.multicolor)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(store.weather.map { "\(Int($0.temp.rounded()))° \($0.word)" } ?? "天气暂无")
+                                .font(.title3.weight(.semibold))
+                            Text(districtText.isEmpty ? store.place : districtText)
+                                .font(.subheadline).foregroundStyle(YangTheme.secondary)
+                        }
+                    }.foregroundStyle(YangTheme.text)
+                        .padding(18).frame(maxWidth: .infinity, alignment: .leading)
+                        .glassCard(radius: YangLayout.radiusCard)
+                    if let times = store.sunTimes {
+                        detailRow("sunrise.fill", "日出", Self.timeText(times.sunrise))
+                        detailRow("sunset.fill", "日落", Self.timeText(times.sunset))
+                    }
+                case .sunset:
+                    if let times = store.sunTimes {
+                        Text(Self.timeText(times.sunset))
+                            .font(.system(size: 64, weight: .semibold, design: .rounded))
+                            .foregroundStyle(YangTheme.text)
+                        Text(sunsetCountdown(times, now: Date()))
+                            .foregroundStyle(YangTheme.secondary)
+                        sunsetArc(times, now: Date())
+                            .frame(height: 220)
+                            .padding(18).glassCard(radius: YangLayout.radiusCard)
+                        detailRow("sunrise.fill", "日出", Self.timeText(times.sunrise))
+                        detailRow("location.fill", "位置",
+                                  districtText.isEmpty ? store.place : districtText)
+                    }
+                case .server:
+                    detailRow("server.rack", store.serverOnline == true ? "服务器在线" : "服务器离线",
+                              Self.uptimeText(store.server?.uptimeSeconds))
+                    metric("CPU", store.server?.cpuPercent)
+                    metric("内存", store.server?.memoryUsedPercent)
+                    metric("磁盘", store.server?.diskUsedPercent)
+                    detailRow("arrow.down.circle.fill", "下载速率",
+                              Self.rateText(store.network?.rxBps))
+                    detailRow("arrow.up.circle.fill", "上传速率",
+                              Self.rateText(store.network?.txBps))
+                    detailRow("gauge.with.dots.needle.33percent", "负载",
+                              store.server?.load1.map { String(format: "%.2f", $0) } ?? "--")
+                    HStack(spacing: 12) {
+                        powerButton("重启", "arrow.clockwise", "restart")
+                        powerButton("关机", "power", "shutdown")
+                    }
+                case .notifications:
+                    EmptyView()
+                }
+            }
+            .padding(22)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func detailRow(_ symbol: String, _ title: String,
+                           _ value: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol).foregroundStyle(YangTheme.accent)
+                .frame(width: 24)
+            Text(title).foregroundStyle(YangTheme.text)
+            Spacer()
+            Text(value).foregroundStyle(YangTheme.secondary)
+                .multilineTextAlignment(.trailing)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 13)
+        .glassCard(radius: YangLayout.radiusCard)
+    }
+
+    private func powerButton(_ title: String, _ symbol: String,
+                             _ action: String) -> some View {
+        Button { powerAction = action } label: {
+            Label(title, systemImage: symbol)
+                .font(.headline).foregroundStyle(.red)
+                .frame(maxWidth: .infinity).padding(.vertical, 14)
+                .glassCard(radius: YangLayout.radiusCard, interactive: true)
+        }.buttonStyle(.plain)
+    }
+
+    static func rateText(_ bps: Double?) -> String {
+        guard let bps else { return "--" }
+        return bytesText(bps) + "/s"
     }
 
     // MARK: - Tools

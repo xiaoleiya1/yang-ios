@@ -8,7 +8,10 @@ import UIKit
 ///
 /// Server contract (owner token on every call, via YangAPI):
 /// - GET/POST /api/storage/settings
-///     {target: "server"|"pc"|"both", keep_server: Bool}
+///     {target: "server"|"pc"|"both"}
+///     No keep-copy option: target=pc deletes the server
+///     relay copy once the PC ack hash verifies; only the
+///     explicit server/both targets keep a server copy.
 /// - GET /api/storage/status
 ///     {online, name, total_bytes, used_bytes, queue_count,
 ///      lan_url, lan_token, ...}
@@ -35,7 +38,6 @@ struct StorageView: View {
     @StateObject private var toast = ToastCenter()
     @State private var unlocked: Bool?
     @State private var target = "server"
-    @State private var keepServer = true
     @State private var settingsLoaded = false
     @State private var settingsError = ""
     @State private var saving = false
@@ -131,7 +133,7 @@ struct StorageView: View {
                          subtitle: serverSubtitle,
                          symbol: "externaldrive.fill"),
             TargetOption(value: "pc", title: "Windows 电脑",
-                         subtitle: "容量大 · 电脑在线时同步",
+                         subtitle: "容量大 · 电脑确认后删服务器中转",
                          symbol: "desktopcomputer"),
             TargetOption(value: "both", title: "双份",
                          subtitle: "服务器和电脑各留一份",
@@ -159,7 +161,7 @@ struct StorageView: View {
                     if index > 0 { YangRowDivider(inset: 42) }
                     Button {
                         YangAPI.haptic()
-                        save(target: option.value, keep: keepServer)
+                        save(target: option.value)
                     } label: {
                         HStack(spacing: 12) {
                             StorageRowIcon(symbol: option.symbol)
@@ -194,23 +196,6 @@ struct StorageView: View {
                     .accessibilityLabel(
                         "\(option.title)\(target == option.value ? "，当前选择" : "")")
                 }
-                YangRowDivider(inset: 42)
-                Toggle(isOn: Binding(
-                    get: { keepServer },
-                    set: { save(target: target, keep: $0) })) {
-                    HStack(spacing: 12) {
-                        StorageRowIcon(symbol: "server.rack")
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("保留服务器副本")
-                            Text("电脑确认收到后，服务器仍留一份")
-                                .font(.caption)
-                                .foregroundStyle(YangTheme.secondary)
-                        }
-                    }
-                }
-                .tint(YangTheme.accent)
-                .padding(.vertical, 8)
-                .disabled(!settingsLoaded || saving)
                 if !settingsError.isEmpty {
                     HStack(spacing: 10) {
                         Text(settingsError)
@@ -474,8 +459,8 @@ struct StorageView: View {
         }
     }
 
-    /// Returns false when the payload carried neither a
-    /// target nor a keep flag (e.g. an empty echo).
+    /// Returns false when the payload carried no target
+    /// (e.g. an empty echo).
     @discardableResult
     private func applySettings(_ object: [String: Any]) -> Bool {
         let dict = StorageParse.merged(object)
@@ -484,12 +469,6 @@ struct StorageView: View {
             dict, ["target", "backup_target", "destination",
                    "storage_target", "mode"]) {
             target = Self.normalizedTarget(raw)
-            found = true
-        }
-        if let keep = StorageParse.bool(
-            dict, ["keep_server", "keep_server_copy",
-                   "retain_server", "server_copy", "keep_copy"]) {
-            keepServer = keep
             found = true
         }
         return found
@@ -513,34 +492,27 @@ struct StorageView: View {
         return "server"
     }
 
-    private func save(target newTarget: String, keep newKeep: Bool) {
+    private func save(target newTarget: String) {
         guard settingsLoaded, !saving else { return }
-        guard newTarget != target || newKeep != keepServer
-        else { return }
+        guard newTarget != target else { return }
         let oldTarget = target
-        let oldKeep = keepServer
         // Optimistic: the check moves now, rolls back with a
         // plain reason if the server refuses.
         target = newTarget
-        keepServer = newKeep
         saving = true
         Task { @MainActor in
             do {
                 let object = try await YangAPI.json(
                     "/api/storage/settings", method: "POST",
-                    body: ["target": newTarget,
-                           "keep_server": newKeep,
-                           "keep_server_copy": newKeep],
+                    body: ["target": newTarget],
                     authorized: true)
                 applySettings(object)
                 settingsError = ""
                 toast.show("备份目标已保存")
-                YangAPI.diag("storage_settings_saved",
-                             newTarget + " keep=\(newKeep)")
+                YangAPI.diag("storage_settings_saved", newTarget)
                 await loadStatus(silent: true)
             } catch {
                 target = oldTarget
-                keepServer = oldKeep
                 toast.show("备份目标保存失败："
                            + YangAPI.friendly(error))
                 YangAPI.diag("storage_settings_save_failed",
