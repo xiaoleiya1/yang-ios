@@ -171,12 +171,11 @@ struct HonorView: View {
                 onCancel: { entryForm = nil })
                 .yangThemeScheme()
         }
-        .confirmationDialog(
+        .alert(
             "删除\(pendingDelete?.label ?? "")？",
             isPresented: Binding(
                 get: { pendingDelete != nil },
-                set: { if !$0 { pendingDelete = nil } }),
-            titleVisibility: .visible) {
+                set: { if !$0 { pendingDelete = nil } })) {
             Button("删除", role: .destructive) {
                 if let pendingDelete { delete(pendingDelete) }
                 pendingDelete = nil

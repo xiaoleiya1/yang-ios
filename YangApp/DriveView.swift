@@ -343,9 +343,9 @@ struct DriveView: View {
         }
         // Irreversible deletes confirm first; moving to the
         // recycle bin (reversible) does not. One dialog for
-        // both: stacked confirmationDialog modifiers on the
+        // both: stacked alert modifiers on the
         // same view can shadow each other in SwiftUI.
-        .confirmationDialog(
+        .alert(
             confirmEmptyTrash ? "清空回收站？" : "彻底删除？",
             isPresented: Binding(
                 get: { purgeIDs != nil || confirmEmptyTrash },
@@ -354,8 +354,7 @@ struct DriveView: View {
                         purgeIDs = nil
                         confirmEmptyTrash = false
                     }
-                }),
-            titleVisibility: .visible) {
+                })) {
             if confirmEmptyTrash {
                 Button("清空", role: .destructive) {
                     confirmEmptyTrash = false

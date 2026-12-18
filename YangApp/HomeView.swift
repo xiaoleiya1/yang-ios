@@ -120,10 +120,9 @@ struct HomeView: View {
         .scrollIndicators(.hidden)
         .inAppBrowser($browserURL)
         .sheet(item: $expandedCard) { card in expandedSheet(card) }
-        .confirmationDialog(powerAction == "restart" ? "重启服务器？" : "关机服务器？",
+        .alert(powerAction == "restart" ? "重启服务器？" : "关机服务器？",
                             isPresented: Binding(get: { powerAction != nil },
-                                                 set: { if !$0 { powerAction = nil } }),
-                            titleVisibility: .visible) {
+                                                 set: { if !$0 { powerAction = nil } })) {
             Button(powerAction == "restart" ? "重启" : "关机", role: .destructive) {
                 if let action = powerAction { Task { await runPower(action) } }
             }
@@ -1215,9 +1214,8 @@ struct NotificationsView: View {
             }
         }
         .onAppear { store.fetchHistory() }
-        .confirmationDialog("清空通知记录？",
-                            isPresented: $confirmClear,
-                            titleVisibility: .visible) {
+        .alert("清空通知记录？",
+                            isPresented: $confirmClear) {
             Button("清空", role: .destructive) {
                 store.clearHistory()
             }

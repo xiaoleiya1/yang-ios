@@ -610,9 +610,8 @@ private struct AlbumViewer: View {
             .padding(.horizontal, 16)
             .padding(.top, 8)
         }
-        .confirmationDialog(
-            "删除这张备份？", isPresented: $confirmDelete,
-            titleVisibility: .visible) {
+        .alert(
+            "删除这张备份？", isPresented: $confirmDelete) {
             Button("删除", role: .destructive) {
                 Task { await deleteCurrent() }
             }

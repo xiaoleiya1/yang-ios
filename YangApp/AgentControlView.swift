@@ -311,8 +311,7 @@ struct LockSecretView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassCard(radius: YangLayout.radiusCard)
         .task { await load() }
-        .confirmationDialog("清除锁屏密码？", isPresented: $confirmClear,
-                            titleVisibility: .visible) {
+        .alert("清除锁屏密码？", isPresented: $confirmClear) {
             Button("清除", role: .destructive) {
                 Task { await clear() }
             }
