@@ -135,7 +135,7 @@ struct AlbumView: View {
                 }
             }
         }
-        .background(YangBackground())
+        .background { if !embedded { YangBackground() } }
         .toastOverlay(toast)
         .task {
             guard unlocked == nil else { return }

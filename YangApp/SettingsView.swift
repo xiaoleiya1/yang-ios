@@ -37,6 +37,8 @@ struct SettingsView: View {
     @State private var permissionHint = ""
     @State private var diagStatus = ""
     @State private var uploadingDiag = false
+    @State private var healthStatus = ""
+    @State private var checkingHealth = false
 
     /// Server-side switch (same one as the home bell): the toggle
     /// only moves when the server confirms, via `notificationsOn`.
@@ -86,7 +88,6 @@ struct SettingsView: View {
                     VStack(spacing: YangLayout.sectionGap) {
                         adminEntry
                         localCard
-                        permissionCard
                         aboutCard
                     }
                     .padding(.horizontal, YangLayout.margin)
@@ -168,23 +169,12 @@ struct SettingsView: View {
     /// no keep-alive; YANG is the in-app list. No
     /// keep-alive toggles either way (2026-12-18).
     private var localCard: some View {
+        // Slim (5.0): 通知接收 / 液态玻璃 / 触感反馈 toggles
+        // and the permission list are gone — glass and
+        // haptics are always on, permissions are requested
+        // at the moment of use. 沉浸模式 stays.
         SettingsSection("本机") {
             notificationModeRow
-            SettingsRowDivider()
-            SettingsToggleRow("通知接收", symbol: "bell.fill",
-                              isOn: notificationsBinding)
-            if !permissionHint.isEmpty {
-                Button(permissionHint) { openSystemSettings() }
-                    .font(.footnote)
-                    .foregroundStyle(YangTheme.accent)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 8)
-                    .buttonStyle(.plain)
-            }
-            SettingsRowDivider()
-            SettingsToggleRow("液态玻璃卡片",
-                              symbol: "rectangle.on.rectangle",
-                              isOn: $liquidGlassCards)
             SettingsRowDivider()
             SettingsToggleRow("沉浸模式",
                               symbol: "rectangle.inset.filled",
@@ -195,9 +185,6 @@ struct SettingsView: View {
                 .onChange(of: keepAwake) { value in
                     UIApplication.shared.isIdleTimerDisabled = value
                 }
-            SettingsRowDivider()
-            SettingsToggleRow("触感反馈", symbol: "hand.tap.fill",
-                              isOn: $haptics)
         }
     }
 
@@ -305,6 +292,30 @@ struct SettingsView: View {
                     .padding(.bottom, 10)
             }
             Button {
+                runHealthCheck()
+            } label: {
+                HStack(spacing: 12) {
+                    SettingsRowIcon(symbol: "heart.text.square.fill")
+                    Text("一键体检")
+                    Spacer()
+                    if checkingHealth {
+                        ProgressView()
+                    }
+                }
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(checkingHealth)
+            if !healthStatus.isEmpty {
+                Text(healthStatus)
+                    .font(.footnote)
+                    .foregroundStyle(YangTheme.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 10)
+            }
+            SettingsRowDivider()
+            Button {
                 uploadDiagnostics()
             } label: {
                 HStack(spacing: 12) {
@@ -327,6 +338,58 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.bottom, 10)
             }
+        }
+    }
+
+    /// One-tap health check: server, update channel,
+    /// pairing, Android channel, storage, permissions —
+    /// each line a plain verdict with its latency.
+    private func runHealthCheck() {
+        checkingHealth = true
+        healthStatus = "正在体检…"
+        Task {
+            var lines: [String] = []
+            func probe(_ name: String, _ path: String,
+                       authorized: Bool = false) async {
+                let start = Date()
+                do {
+                    _ = try await YangAPI.json(
+                        path, authorized: authorized)
+                    let ms = Int(Date()
+                        .timeIntervalSince(start) * 1000)
+                    lines.append("✓ \(name) · \(ms)ms")
+                } catch {
+                    lines.append("✗ \(name) · "
+                        + YangAPI.friendly(error))
+                }
+            }
+            await probe("服务器", "/api/health")
+            await probe("更新通道", "/api/update/ios")
+            await probe("通知记录", "/api/push/history",
+                        authorized: true)
+            await probe("备份存储", "/api/storage/status",
+                        authorized: true)
+            await probe("安卓通道", "/api/agent/status?limit=1",
+                        authorized: true)
+            lines.append("通道 · "
+                + LANManager.shared.androidChannelText
+                + (LANManager.shared.androidOnLAN
+                   ? "直连" : " · 中转可控"))
+            lines.append("定位 · " + locationStatus
+                         + " · 通知 · " + notificationStatus
+                         + " · 相册 · " + photoStatus)
+            let free = (try? FileManager.default
+                .attributesOfFileSystem(
+                    forPath: NSHomeDirectory())[.systemFreeSize]
+                as? NSNumber)?.int64Value ?? 0
+            lines.append("本机可用空间 · "
+                + ByteCountFormatter.string(
+                    fromByteCount: free,
+                    countStyle: .file))
+            healthStatus = lines.joined(separator: "\n")
+            checkingHealth = false
+            YangAPI.diag("health_check_done",
+                         lines.joined(separator: "; "))
         }
     }
 

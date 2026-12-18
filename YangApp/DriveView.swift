@@ -287,7 +287,10 @@ struct DriveView: View {
                 }
             }
         }
-        .background(YangBackground())
+        // Embedded in 云空间 the parent owns the backdrop;
+        // a second gradient here made a visible band under
+        // the segment/search row.
+        .background { if !embedded { YangBackground() } }
         .toastOverlay(toast)
         .task {
             guard unlocked == nil else { return }

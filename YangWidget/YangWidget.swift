@@ -183,7 +183,9 @@ struct YangWidgetView: View {
         if entry.style == .latest { return 1 }
         switch family {
         case .systemSmall, .accessoryCircular: return 1
-        case .systemMedium, .accessoryRectangular:
+        case .systemMedium:
+            return 3
+        case .accessoryRectangular:
             return entry.style == .compact ? 3 : 2
         case .systemExtraLarge: return 8
         default: return entry.style == .compact ? 8 : 6

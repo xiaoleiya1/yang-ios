@@ -257,7 +257,8 @@ enum YangGlassCards {
 }
 
 private struct YangGlassCardModifier: ViewModifier {
-    @AppStorage(YangGlassCards.storageKey)
+    // Liquid glass is always on (5.0: the settings toggle
+    // was removed; a stored off value must not linger).
     private var liquidGlass = true
     var radius: CGFloat
     var interactive: Bool
@@ -438,5 +439,163 @@ extension View {
             .padding(.bottom, 32)
             .frame(maxWidth: 900)
             .frame(maxWidth: .infinity)
+    }
+}
+
+
+/// The one YANG mark, drawn (not the old raster logo):
+/// a sky -> mint -> warm glass rounded square with a bold
+/// white Y, matching the download-page palette and the
+/// capsule it sits in. Used in the home header; the app
+/// icon keeps its own artwork.
+struct YangMark: View {
+    var size: CGFloat = 28
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.32,
+                             style: .continuous)
+                .fill(LinearGradient(
+                    colors: [YangTheme.sky, YangTheme.mint,
+                             YangTheme.warm],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing))
+            RoundedRectangle(cornerRadius: size * 0.32,
+                             style: .continuous)
+                .fill(LinearGradient(
+                    colors: [.white.opacity(0.45), .clear],
+                    startPoint: .top, endPoint: .center))
+            Text("Y")
+                .font(.system(size: size * 0.58,
+                              weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.18),
+                        radius: 1, y: 0.5)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Friendly device names: model codes never reach the UI.
+/// SER-AN00 is the owner's 荣耀Power2; unknown codes pass
+/// through unchanged (a remark always wins over this).
+enum DeviceName {
+    static func pretty(_ raw: String) -> String {
+        let name = raw.trimmingCharacters(in: .whitespaces)
+        switch name.uppercased() {
+        case "SER-AN00": return "荣耀Power2"
+        default:
+            if name.uppercased().contains("SER-AN00") {
+                return "荣耀Power2"
+            }
+            return name.isEmpty ? "设备" : name
+        }
+    }
+}
+
+/// Living weather backdrop for the greeting card / weather
+/// sheet: rain streaks fall, snow drifts, the sun breathes,
+/// clouds slide. Deterministic pseudo-random layout (no
+/// per-frame allocation), clipped by the card. In widgets
+/// pass `animated: false` for a static snapshot version.
+struct WeatherFX: View {
+    var code: Int?
+    var animated = true
+
+    private var kind: String {
+        switch code ?? -1 {
+        case 0: return "sun"
+        case 51...67, 80...82, 95...: return "rain"
+        case 71...77, 85, 86: return "snow"
+        case 1, 2, 3, 45, 48: return "cloud"
+        default: return "none"
+        }
+    }
+
+    var body: some View {
+        Group {
+            if kind == "none" {
+                Color.clear
+            } else if animated {
+                TimelineView(.animation(
+                    minimumInterval: 1.0 / 30.0)) { context in
+                    canvas(at: context.date
+                        .timeIntervalSinceReferenceDate)
+                }
+            } else {
+                canvas(at: 0.35)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func canvas(at time: Double) -> some View {
+        Canvas { ctx, size in
+            switch kind {
+            case "rain":
+                for i in 0..<34 {
+                    let seed = Double(i) * 0.6180339887
+                    let x = (seed.truncatingRemainder(
+                        dividingBy: 1)) * size.width
+                    let speed = 0.55 + (seed * 7)
+                        .truncatingRemainder(dividingBy: 0.5)
+                    let y = ((seed * 13 + time * speed)
+                        .truncatingRemainder(dividingBy: 1.15)
+                        - 0.075) * size.height
+                    var path = Path()
+                    path.move(to: CGPoint(x: x, y: y))
+                    path.addLine(to: CGPoint(
+                        x: x - 3, y: y + 13))
+                    ctx.stroke(path, with: .color(
+                        YangTheme.sky.opacity(0.5)),
+                        lineWidth: 1.6)
+                }
+            case "snow":
+                for i in 0..<30 {
+                    let seed = Double(i) * 0.7548776662
+                    let baseX = (seed.truncatingRemainder(
+                        dividingBy: 1)) * size.width
+                    let x = baseX + sin(time * 0.9
+                        + seed * 20) * 7
+                    let y = ((seed * 11 + time * 0.07)
+                        .truncatingRemainder(dividingBy: 1.1)
+                        - 0.05) * size.height
+                    let r = 1.6 + (seed * 5)
+                        .truncatingRemainder(dividingBy: 2.2)
+                    ctx.fill(Path(ellipseIn: CGRect(
+                        x: x - r, y: y - r,
+                        width: r * 2, height: r * 2)),
+                        with: .color(.white.opacity(0.75)))
+                }
+            case "sun":
+                let pulse = 1 + sin(time * 1.4) * 0.05
+                let center = CGPoint(
+                    x: size.width * 0.86,
+                    y: size.height * 0.22)
+                for ring in 0..<3 {
+                    let r = (26 + Double(ring) * 17) * pulse
+                    ctx.fill(Path(ellipseIn: CGRect(
+                        x: center.x - r, y: center.y - r,
+                        width: r * 2, height: r * 2)),
+                        with: .color(YangTheme.warm.opacity(
+                            0.16 - Double(ring) * 0.045)))
+                }
+            default: // cloud drift
+                for i in 0..<4 {
+                    let seed = Double(i) * 0.37
+                    let drift = ((seed + time * 0.008)
+                        .truncatingRemainder(dividingBy: 1.3)
+                        - 0.15) * size.width
+                    let y = size.height
+                        * (0.12 + Double(i) * 0.2)
+                    let w = size.width * 0.34
+                    ctx.fill(Path(ellipseIn: CGRect(
+                        x: drift, y: y, width: w,
+                        height: w * 0.32)),
+                        with: .color(.white.opacity(0.20)))
+                }
+            }
+        }
     }
 }

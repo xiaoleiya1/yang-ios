@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 云空间: 相册 + 文件 merged into one entry. A single glass
 /// segmented capsule switches between the album and the drive;
@@ -31,18 +32,24 @@ struct CloudView: View {
             NativePageHeader(title: "云空间", onBack: onBack)
             segment
                 .padding(.horizontal, YangLayout.margin)
-                .padding(.bottom, 12)
+                .padding(.bottom, 8)
                 .frame(maxWidth: 900)
                 .frame(maxWidth: .infinity)
+                // Above both pages, always: the segment must
+                // never lose a tap to a page underneath
+                // （文件点不回相册， 2026-12-18).
+                .zIndex(2)
             ZStack {
                 AlbumView(embedded: true) { onBack() }
                     .opacity(tab == .album ? 1 : 0)
                     .allowsHitTesting(tab == .album)
                     .accessibilityHidden(tab != .album)
+                    .zIndex(tab == .album ? 1 : 0)
                 DriveView(embedded: true) { onBack() }
                     .opacity(tab == .files ? 1 : 0)
                     .allowsHitTesting(tab == .files)
                     .accessibilityHidden(tab != .files)
+                    .zIndex(tab == .files ? 1 : 0)
             }
             .animation(YangMotion.page, value: tab)
         }
@@ -57,9 +64,11 @@ struct CloudView: View {
     /// the pale accent wash + semibold label (never a dark
     /// capsule hiding text), matching the home capsules.
     private var segment: some View {
-        // Plain material capsule, no glassEffect container:
-        // the iOS 26 glass layer over the whole segment was
-        // swallowing the buttons' taps (2026-12-18).
+        // Flat glass fill, no material band: the
+        // ultraThinMaterial strip between the segment and
+        // the search row read as an ugly frosted stripe
+        // (2026-12-18). Selected half is a sliding
+        // sky->mint capsule (matched geometry).
         HStack(spacing: 6) {
             segmentButton(.album, "相册",
                           "photo.on.rectangle.angled")
@@ -67,39 +76,49 @@ struct CloudView: View {
                           "folder.fill")
         }
         .padding(5)
-        .background(.ultraThinMaterial,
-                    in: RoundedRectangle(cornerRadius: 22,
-                                         style: .continuous))
+        .glassCard(radius: 24)
     }
 
     private func segmentButton(_ value: CloudTab, _ title: String,
                                _ symbol: String) -> some View {
         let selected = tab == value
-        return Button {
+        return HStack(spacing: 7) {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .medium))
+            Text(title)
+                .font(.subheadline.weight(
+                    selected ? .semibold : .regular))
+        }
+        .foregroundStyle(selected ? YangTheme.text
+                                  : YangTheme.secondary)
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .padding(.vertical, 4)
+        .background {
+            if selected {
+                Capsule(style: .continuous)
+                    .fill(LinearGradient(
+                        colors: [YangTheme.sky.opacity(0.35),
+                                 YangTheme.mint.opacity(0.35)],
+                        startPoint: .leading,
+                        endPoint: .trailing))
+                    .matchedGeometryEffect(
+                        id: "cloudSegment",
+                        in: segmentGlass)
+            }
+        }
+        .contentShape(Rectangle())
+        // Tap gesture, not Button: glass layers above a
+        // button swallowed its taps on iOS 26; the gesture
+        // on the full half always lands. Switching also
+        // drops the file-search keyboard.
+        .onTapGesture {
             guard !selected else { return }
             YangAPI.haptic()
+            UIApplication.shared.sendAction(
+                #selector(UIResponder.resignFirstResponder),
+                to: nil, from: nil, for: nil)
             withAnimation(YangMotion.spring) { tab = value }
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: symbol)
-                    .font(.system(size: 15, weight: .medium))
-                Text(title)
-                    .font(.subheadline.weight(
-                        selected ? .semibold : .regular))
-            }
-            .foregroundStyle(selected ? YangTheme.text
-                                      : YangTheme.secondary)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .padding(.vertical, 4)
-            .background {
-                if selected {
-                    Capsule(style: .continuous)
-                        .fill(YangTheme.accent.opacity(0.18))
-                }
-            }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }

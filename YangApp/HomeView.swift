@@ -39,6 +39,14 @@ struct HomeView: View {
     /// Morph identity: header capsules blend in their container.
     @State private var browserURL: BrowserURL?
     @State private var expandedCard: Card?
+    @State private var showSearch = false
+    @State private var expandedSelection: Card?
+    @State private var placeQuery = ""
+    @State private var placeResults: [HomeStore.PlaceResult] = []
+    @State private var searchingPlace = false
+    /// Live LAN state for the Android channel label
+    /// （局域网·ADB / 非局域网·无障碍）, flips in real time.
+    @ObservedObject private var lan = LANManager.shared
     @State private var districtText = ""
     @State private var powerAction: String?
     @State private var powerMessage = ""
@@ -118,7 +126,17 @@ struct HomeView: View {
         }
         .scrollIndicators(.hidden)
         .inAppBrowser($browserURL)
-        .sheet(item: $expandedCard) { card in expandedSheet(card) }
+        .sheet(item: $expandedCard) { card in
+            expandedPager(starting: card)
+        }
+        .sheet(isPresented: $showSearch) {
+            GlobalSearchView(store: store,
+                             onOpenRemote: onOpenRemote,
+                             onOpenCloud: onOpenCloud,
+                             onOpenHonor: onOpenHonor,
+                             onOpenAccounting: onOpenAccounting)
+                .yangThemeScheme()
+        }
         .alert(powerAction == "restart" ? "重启服务器？" : "关机服务器？",
                             isPresented: Binding(get: { powerAction != nil },
                                                  set: { if !$0 { powerAction = nil } })) {
@@ -134,7 +152,13 @@ struct HomeView: View {
         // A horizontal card swipe must not also scroll the page.
         .scrollDisabled(isPaging)
         .refreshable { store.refreshAll() }
-        .onAppear { store.start() }
+        .onAppear {
+            store.start()
+            // Home shows the Android channel live, so LAN
+            // discovery runs here too (one permission prompt,
+            // then the label tracks join/leave in real time).
+            LANManager.shared.startBrowsing()
+        }
         .onDisappear {
             // Never leave the page scroll locked or the label
             // up if a swipe is interrupted by navigation.
@@ -184,7 +208,14 @@ struct HomeView: View {
                       ? "greeting" : pendingCard)
               }) else { return }
         currentCard = index
+        let target = cards[index]
         self.pendingCard = nil
+        // Widget tap = open that card expanded (same as
+        // tapping the home card), not just paging to it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            expandedCard = target
+            if target == .greeting { loadDistrict() }
+        }
     }
 
     /// Only while unpaired: one quiet row, same width and
@@ -245,7 +276,7 @@ struct HomeView: View {
             guard let a = store.android, a.online == true else {
                 return "安卓离线"
             }
-            return "安卓在线 · 电量 \(a.battery.map(String.init) ?? "--")% · \(a.networkText)"
+            return "安卓在线 · \(lan.androidChannelText) · 电量 \(a.battery.map(String.init) ?? "--")%"
         case .server:
             return store.reminders.first { $0.scene == "server" }?.text
                 ?? (store.serverOnline == nil ? "服务器"
@@ -258,11 +289,7 @@ struct HomeView: View {
         YangGlassContainer(spacing: 16) {
             HStack(spacing: 10) {
                 HStack(spacing: 10) {
-                    Image("YangLogo")
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 28, height: 28)
-                        .clipShape(Circle())
+                    YangMark(size: 28)
                     if ongoing.top != nil {
                         Circle()
                             .fill(YangTheme.accent)
@@ -306,6 +333,10 @@ struct HomeView: View {
                 Spacer(minLength: 0)
 
                 HStack(spacing: 2) {
+                    headerButton("magnifyingglass") {
+                        showSearch = true
+                    }
+                    .accessibilityLabel("全局搜索")
                     // Day/night: tap cycles 自动 → 浅色 → 深色.
                     headerButton(themeMode.symbol) {
                         themeModeRaw = themeMode.next.rawValue
@@ -458,6 +489,16 @@ struct HomeView: View {
     }
 
     private var greetingCard: some View {
+        ZStack {
+            WeatherFX(code: store.weather?.code)
+                .clipShape(RoundedRectangle(
+                    cornerRadius: YangLayout.radiusHero,
+                    style: .continuous))
+            greetingCardContent
+        }
+    }
+
+    private var greetingCardContent: some View {
         cardShell(interactive: true) {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let now = context.date
@@ -493,7 +534,10 @@ struct HomeView: View {
                                     .font(.headline)
                                     .foregroundStyle(YangTheme.text)
                                     .lineLimit(1)
-                                Text(store.place)
+                                Text(store.place
+                                     + (weather.rainProbNext.map {
+                                         " · 降雨 \($0)%"
+                                       } ?? ""))
                                     .font(.footnote)
                                     .foregroundStyle(YangTheme.secondary)
                                     .lineLimit(1)
@@ -530,6 +574,15 @@ struct HomeView: View {
                 HStack {
                     Text("通知")
                         .font(.system(size: 16, weight: .semibold))
+                    if store.unreadCount > 0 {
+                        Text("\(store.unreadCount) 未读")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(YangTheme.onAccent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(YangTheme.accent,
+                                        in: Capsule())
+                    }
                     Spacer()
                     Image(systemName: "chevron.up")
                         .font(.caption.weight(.semibold))
@@ -566,7 +619,7 @@ struct HomeView: View {
                         .font(.headline)
                         .foregroundStyle(YangTheme.text)
                     Spacer()
-                    Text(store.android?.model ?? "备用机")
+                    Text(store.android?.displayModel ?? "备用机")
                         .font(.caption)
                         .foregroundStyle(YangTheme.secondary)
                         .lineLimit(1)
@@ -603,7 +656,10 @@ struct HomeView: View {
                 metric("电量", store.android?.battery.map(Double.init))
                 Spacer(minLength: 0)
                 Text(store.android?.online == true
-                     ? "↓ \(Self.rateText(store.android?.rxBps)) · ↑ \(Self.rateText(store.android?.txBps)) · 点开控制安卓"
+                     ? "\(lan.androidChannelText)"
+                       + (lan.androidOnLAN
+                          ? "直连" : " · 中转可控")
+                       + " · ↓ \(Self.rateText(store.android?.rxBps)) · ↑ \(Self.rateText(store.android?.txBps))"
                      : "超过 3 分钟未上报，点开查看")
                     .font(.caption)
                     .foregroundStyle(YangTheme.secondary)
@@ -714,6 +770,54 @@ struct HomeView: View {
         } catch { powerMessage = YangAPI.friendly(error) }
     }
 
+    /// Expanded big cards page left/right through all four
+    /// （时间天气/通知/安卓/服务器）, dots + label at the
+    /// bottom; half-sheet first, swipe up for full.
+    private func expandedPager(starting card: Card) -> some View {
+        ZStack(alignment: .bottom) {
+            TabView(selection: Binding(
+                get: { expandedSelection ?? card },
+                set: { expandedSelection = $0 })) {
+                ForEach(cards) { item in
+                    expandedSheet(item)
+                        .tag(item as Card?)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            HStack(spacing: 6) {
+                ForEach(cards) { item in
+                    Capsule()
+                        .fill((expandedSelection ?? card) == item
+                              ? YangTheme.accent
+                              : YangTheme.secondary.opacity(0.35))
+                        .frame(width: (expandedSelection ?? card)
+                               == item ? 18 : 7, height: 7)
+                }
+                Text((expandedSelection ?? card).label)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(YangTheme.secondary)
+                    .padding(.leading, 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .glassCapsule(interactive: false)
+            .padding(.bottom, 10)
+            .animation(YangMotion.spring,
+                       value: expandedSelection)
+        }
+        .background(YangBackground())
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .onAppear { expandedSelection = card }
+        .onChange(of: expandedSelection) { value in
+            if value == .greeting { loadDistrict() }
+            if let value,
+               let index = cards.firstIndex(of: value) {
+                currentCard = index
+            }
+        }
+    }
+
     @ViewBuilder
     private func expandedSheet(_ card: Card) -> some View {
         if card == .notifications {
@@ -727,8 +831,6 @@ struct HomeView: View {
                     onOpenRemote()
                 })
             .background(YangBackground())
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
         } else {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -758,19 +860,49 @@ struct HomeView: View {
                             dayProgress(context.date)
                         }
                     }
-                    HStack(spacing: 14) {
-                        Image(systemName: store.weather?.symbol ?? "cloud.fill")
-                            .font(.system(size: 44)).symbolRenderingMode(.multicolor)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(store.weather.map { "\(Int($0.temp.rounded()))° \($0.word)" } ?? "天气暂无")
-                                .font(.title3.weight(.semibold))
-                            Text(districtText.isEmpty ? store.place : districtText)
-                                .font(.subheadline).foregroundStyle(YangTheme.secondary)
-                        }
-                    }.foregroundStyle(YangTheme.text)
-                        .padding(18).frame(maxWidth: .infinity, alignment: .leading)
-                        .glassCard(radius: YangLayout.radiusCard)
-                    if let times = store.sunTimes {
+                    ZStack {
+                        WeatherFX(code: store.weather?.code)
+                            .clipShape(RoundedRectangle(
+                                cornerRadius: YangLayout.radiusCard,
+                                style: .continuous))
+                        HStack(spacing: 14) {
+                            Image(systemName: store.weather?.symbol ?? "cloud.fill")
+                                .font(.system(size: 44)).symbolRenderingMode(.multicolor)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(store.weather.map { "\(Int($0.temp.rounded()))° \($0.word)" } ?? "天气暂无")
+                                    .font(.title3.weight(.semibold))
+                                Text(districtText.isEmpty ? store.place : districtText)
+                                    .font(.subheadline).foregroundStyle(YangTheme.secondary)
+                                if let w = store.weather {
+                                    Text([w.feelsLike.map {
+                                              "体感 \(Int($0.rounded()))°" },
+                                          w.rainProbNext.map {
+                                              "降雨概率 \($0)%" },
+                                          w.precipitation.flatMap {
+                                              $0 > 0 ? String(
+                                                  format: "降水 %.1fmm",
+                                                  $0) : nil }]
+                                        .compactMap { $0 }
+                                        .joined(separator: " · "))
+                                        .font(.caption)
+                                        .foregroundStyle(YangTheme.secondary)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }.foregroundStyle(YangTheme.text)
+                            .padding(18)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .glassCard(radius: YangLayout.radiusCard)
+                    weatherDetailGrid
+                    hourlyStrip
+                    dailyList
+                    placePicker
+                    if let w = store.weather,
+                       let rise = w.sunrise, let set = w.sunset {
+                        detailRow("sunrise.fill", "日出", Self.timeText(rise))
+                        detailRow("sunset.fill", "日落", Self.timeText(set))
+                    } else if let times = store.sunTimes {
                         detailRow("sunrise.fill", "日出", Self.timeText(times.sunrise))
                         detailRow("sunset.fill", "日落", Self.timeText(times.sunset))
                     }
@@ -794,7 +926,12 @@ struct HomeView: View {
                     detailRow("smartphone",
                               store.android?.online == true
                                   ? "安卓在线" : "安卓离线",
-                              store.android?.model ?? "备用机")
+                              store.android?.displayModel ?? "备用机")
+                    detailRow(lan.androidOnLAN ? "wifi" : "antenna.radiowaves.left.and.right",
+                              "控制通道",
+                              lan.androidOnLAN
+                                  ? "局域网 · ADB 直连"
+                                  : "非局域网 · 无障碍（中转可控）")
                     detailRow("battery.75", "电池",
                               (store.android?.battery.map {
                                   "\($0)%" } ?? "--")
@@ -832,9 +969,276 @@ struct HomeView: View {
             .padding(22)
         }
         .background(YangBackground())
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
         }
+    }
+
+    @ViewBuilder
+    private var weatherDetailGrid: some View {
+        if let w = store.weather {
+            LazyVGrid(columns: [GridItem(.flexible()),
+                                GridItem(.flexible())],
+                      spacing: 10) {
+                weatherMetric("thermometer.medium", "体感",
+                    w.feelsLike.map { "\(Int($0.rounded()))°" })
+                weatherMetric("humidity.fill", "湿度",
+                    w.humidity.map { "\($0)%" })
+                weatherMetric("wind", "风",
+                    w.windText.isEmpty ? nil : w.windText)
+                weatherMetric("gauge.with.dots.needle.50percent",
+                    "气压",
+                    w.pressure.map {
+                        String(format: "%.0f hPa", $0) })
+            }
+        }
+    }
+
+    private func weatherMetric(_ symbol: String,
+                               _ title: String,
+                               _ value: String?) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .foregroundStyle(YangTheme.accent)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.caption)
+                    .foregroundStyle(YangTheme.secondary)
+                Text(value ?? "--")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(YangTheme.text)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 11)
+        .glassCard(radius: YangLayout.radiusCard)
+    }
+
+    @ViewBuilder
+    private var hourlyStrip: some View {
+        if let hours = store.weather?.hourly,
+           !hours.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("逐小时").font(.headline)
+                    .foregroundStyle(YangTheme.text)
+                ScrollView(.horizontal,
+                           showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(hours) { hour in
+                            VStack(spacing: 5) {
+                                Text(Self.hourText(hour.at))
+                                    .font(.caption)
+                                    .foregroundStyle(
+                                        YangTheme.secondary)
+                                Image(systemName:
+                                    HomeStore.Weather(
+                                        temp: hour.temp,
+                                        code: hour.code).symbol)
+                                    .symbolRenderingMode(
+                                        .multicolor)
+                                Text("\(Int(hour.temp.rounded()))°")
+                                    .font(.subheadline
+                                        .weight(.semibold))
+                                    .foregroundStyle(
+                                        YangTheme.text)
+                                Text(hour.rainProb.map {
+                                        "\($0)%"
+                                     } ?? " ")
+                                    .font(.caption2)
+                                    .foregroundStyle(
+                                        YangTheme.accentSky)
+                            }
+                            .padding(.vertical, 10)
+                            .frame(width: 56)
+                            .glassCard(
+                                radius: YangLayout.radiusRow)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var dailyList: some View {
+        if let days = store.weather?.daily, !days.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("未来 7 天").font(.headline)
+                    .foregroundStyle(YangTheme.text)
+                VStack(spacing: 0) {
+                    ForEach(Array(days.enumerated()),
+                            id: \.element.id) { index, day in
+                        HStack(spacing: 10) {
+                            Text(index == 0 ? "今天"
+                                 : Self.dayText(day.at))
+                                .font(.subheadline)
+                                .foregroundStyle(YangTheme.text)
+                                .frame(width: 64,
+                                       alignment: .leading)
+                            Image(systemName:
+                                HomeStore.Weather(
+                                    temp: day.hi,
+                                    code: day.code).symbol)
+                                .symbolRenderingMode(.multicolor)
+                                .frame(width: 24)
+                            Text(day.rainProb.map { "\($0)%" }
+                                 ?? "")
+                                .font(.caption)
+                                .foregroundStyle(
+                                    YangTheme.accentSky)
+                                .frame(width: 42,
+                                       alignment: .leading)
+                            Spacer(minLength: 0)
+                            Text("\(Int(day.lo.rounded()))°")
+                                .foregroundStyle(
+                                    YangTheme.secondary)
+                            tempRangeBar(lo: day.lo, hi: day.hi,
+                                         days: days)
+                            Text("\(Int(day.hi.rounded()))°")
+                                .font(.subheadline
+                                    .weight(.semibold))
+                                .foregroundStyle(YangTheme.text)
+                        }
+                        .padding(.vertical, 9)
+                        if index < days.count - 1 {
+                            YangRowDivider()
+                        }
+                    }
+                }
+                .yangGroupedCard()
+            }
+        }
+    }
+
+    private func tempRangeBar(
+        lo: Double, hi: Double,
+        days: [HomeStore.DayPoint]) -> some View {
+        let minLo = days.map(\.lo).min() ?? lo
+        let maxHi = days.map(\.hi).max() ?? hi
+        let span = max(maxHi - minLo, 1)
+        return GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(
+                    YangTheme.secondary.opacity(0.22))
+                Capsule().fill(LinearGradient(
+                    colors: [YangTheme.sky, YangTheme.warm],
+                    startPoint: .leading,
+                    endPoint: .trailing))
+                    .frame(width: max(10, geo.size.width
+                        * (hi - lo) / span))
+                    .offset(x: geo.size.width
+                        * (lo - minLo) / span)
+            }
+        }
+        .frame(width: 72, height: 5)
+    }
+
+    /// Weather region: search a city, or follow GPS.
+    private var placePicker: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "mappin.and.ellipse")
+                    .foregroundStyle(YangTheme.accent)
+                Text("天气地区")
+                    .font(.headline)
+                    .foregroundStyle(YangTheme.text)
+                Spacer(minLength: 0)
+                if store.weatherPlaceOverride != nil {
+                    Button("跟随定位") {
+                        store.clearWeatherPlace()
+                        placeResults = []
+                        placeQuery = ""
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(YangTheme.accent)
+                    .buttonStyle(.plain)
+                }
+            }
+            HStack(spacing: 8) {
+                TextField("搜索城市，如 杭州", text: $placeQuery)
+                    .submitLabel(.search)
+                    .onSubmit { searchPlaces() }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .glassCapsule(interactive: false)
+                Button {
+                    searchPlaces()
+                } label: {
+                    if searchingPlace {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("搜索")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
+                .foregroundStyle(YangTheme.accent)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .glassCapsule()
+                .buttonStyle(.plain)
+            }
+            ForEach(placeResults) { result in
+                Button {
+                    store.setWeatherPlace(
+                        name: result.name,
+                        lat: result.lat, lng: result.lng)
+                    placeResults = []
+                    placeQuery = ""
+                    districtText = result.detail
+                } label: {
+                    HStack {
+                        Text(result.name)
+                            .foregroundStyle(YangTheme.text)
+                        if !result.detail.isEmpty {
+                            Text(result.detail)
+                                .font(.caption)
+                                .foregroundStyle(
+                                    YangTheme.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(
+                                YangTheme.secondary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .glassCard(radius: YangLayout.radiusRow,
+                               interactive: true)
+                    .contentShape(RoundedRectangle(
+                        cornerRadius: YangLayout.radiusRow))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func searchPlaces() {
+        let query = placeQuery
+        guard !query.trimmingCharacters(
+            in: .whitespaces).isEmpty else { return }
+        searchingPlace = true
+        Task {
+            placeResults = await store.searchPlaces(query)
+            searchingPlace = false
+            if placeResults.isEmpty {
+                store.showTransient("没找到这个地区")
+            }
+        }
+    }
+
+    static func hourText(_ at: Double) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH时"
+        return formatter.string(
+            from: Date(timeIntervalSince1970: at))
+    }
+
+    static func dayText(_ at: Double) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "EEE"
+        return formatter.string(
+            from: Date(timeIntervalSince1970: at))
     }
 
     private func detailRow(_ symbol: String, _ title: String,
@@ -991,8 +1395,6 @@ struct HomeView: View {
     }
 
     private func haptic() {
-        guard UserDefaults.standard.object(forKey: "yang-haptics")
-                as? Bool ?? true else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
@@ -1270,8 +1672,14 @@ struct NotificationsView: View {
             .animation(YangMotion.page, value: filter)
         }
         .onAppear {
+            store.notificationsSheetOpen = true
+            store.markNotificationsRead()
             store.fetchHistory()
             store.fetchSettings()
+        }
+        .onDisappear {
+            store.notificationsSheetOpen = false
+            store.markNotificationsRead()
         }
         .alert("清空通知记录？",
                             isPresented: $confirmClear) {
@@ -1422,6 +1830,233 @@ struct NotificationsView: View {
                     proxy.scrollTo(value, anchor: .center)
                 }
             }
+        }
+    }
+}
+
+
+/// Global search (5.0): one sheet over 功能入口 / 通知记录 /
+/// 记账记录 / 云空间文件. No new home entry — the header
+/// magnifier opens it. Results jump to the owning page.
+struct GlobalSearchView: View {
+    @ObservedObject var store: HomeStore
+    var onOpenRemote: () -> Void
+    var onOpenCloud: (CloudTab) -> Void
+    var onOpenHonor: () -> Void
+    var onOpenAccounting: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var files: [String] = []
+    @State private var searchingFiles = false
+    @State private var searchTask: Task<Void, Never>?
+
+    private var q: String {
+        query.trimmingCharacters(in: .whitespaces)
+            .lowercased()
+    }
+
+    private var tools: [(String, String, () -> Void)] {
+        [("云空间", "icloud.fill", { onOpenCloud(.album) }),
+         ("远程控制", "display", onOpenRemote),
+         ("荣耀工作台", "storefront.fill", onOpenHonor),
+         ("记账", "yensign.circle.fill", onOpenAccounting),
+         ("通知", "bell.fill", {
+             PendingDeepLink.open(
+                 URL(string: "yang://notifications")!)
+         }),
+         ("备份存储", "externaldrive.fill", {
+             PendingDeepLink.open(
+                 URL(string: "yang://settings")!)
+         })]
+            .filter { q.isEmpty
+                || $0.0.lowercased().contains(q) }
+    }
+
+    private var notices: [HomeStore.NotifyItem] {
+        guard !q.isEmpty else { return [] }
+        return store.history.filter {
+            ($0.title ?? "").lowercased().contains(q)
+                || ($0.body ?? "").lowercased().contains(q)
+        }.prefix(8).map { $0 }
+    }
+
+    private var ledger: [LedgerEntry] {
+        guard !q.isEmpty else { return [] }
+        return LedgerStore.shared.data.entries.filter {
+            $0.category.lowercased().contains(q)
+                || $0.note.lowercased().contains(q)
+        }.prefix(8).map { $0 }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                YangBackground()
+                ScrollView {
+                    VStack(alignment: .leading,
+                           spacing: YangLayout.sectionGap) {
+                        section("功能", tools.map {
+                            ($0.1, $0.0, "", $0.2) })
+                        if !notices.isEmpty {
+                            section("通知", notices.map { item in
+                                ("bell.fill", item.app,
+                                 item.message, {
+                                     if let raw = item.url,
+                                        let url = URL(
+                                            string: raw) {
+                                         PendingDeepLink
+                                             .open(url)
+                                     }
+                                 })
+                            })
+                        }
+                        if !ledger.isEmpty {
+                            section("记账", ledger.map { entry in
+                                ("yensign.circle.fill",
+                                 entry.category,
+                                 (entry.note.isEmpty
+                                  ? "" : entry.note + " · ")
+                                 + "¥\(Int(entry.amount))",
+                                 onOpenAccounting)
+                            })
+                        }
+                        if searchingFiles {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("正在搜云空间文件…")
+                                    .font(.caption)
+                                    .foregroundStyle(
+                                        YangTheme.secondary)
+                            }
+                        } else if !files.isEmpty {
+                            section("云空间文件", files.map {
+                                ("doc.fill", $0, "",
+                                 { onOpenCloud(.files) })
+                            })
+                        }
+                        if !q.isEmpty, tools.isEmpty,
+                           notices.isEmpty, ledger.isEmpty,
+                           files.isEmpty, !searchingFiles {
+                            Text("没有找到「\(query)」")
+                                .foregroundStyle(
+                                    YangTheme.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 40)
+                        }
+                    }
+                    .padding(.horizontal, YangLayout.margin)
+                    .padding(.top, 8)
+                    .padding(.bottom, 32)
+                }
+                .scrollIndicators(.hidden)
+            }
+            .foregroundStyle(YangTheme.text)
+            .tint(YangTheme.accent)
+            .navigationTitle("搜索")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+            .searchable(text: $query,
+                        prompt: "功能 / 通知 / 记账 / 文件")
+            .onChange(of: query) { _ in scheduleFileSearch() }
+        }
+        .presentationDetents([.large])
+    }
+
+    @ViewBuilder
+    private func section(
+        _ title: String,
+        _ rows: [(String, String, String, () -> Void)]
+    ) -> some View {
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                YangSectionTitle(title)
+                VStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()),
+                            id: \.offset) { index, row in
+                        Button {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 0.25) {
+                                row.3()
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: row.0)
+                                    .foregroundStyle(
+                                        YangTheme.accent)
+                                    .frame(width: 26)
+                                VStack(alignment: .leading,
+                                       spacing: 1) {
+                                    Text(row.1)
+                                        .foregroundStyle(
+                                            YangTheme.text)
+                                        .lineLimit(1)
+                                    if !row.2.isEmpty {
+                                        Text(row.2)
+                                            .font(.caption)
+                                            .foregroundStyle(
+                                                YangTheme
+                                                    .secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName:
+                                    "chevron.right")
+                                    .font(.caption
+                                        .weight(.semibold))
+                                    .foregroundStyle(
+                                        YangTheme.secondary)
+                            }
+                            .padding(.vertical, 11)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        if index < rows.count - 1 {
+                            YangRowDivider(inset: 38)
+                        }
+                    }
+                }
+                .yangGroupedCard()
+            }
+        }
+    }
+
+    private func scheduleFileSearch() {
+        searchTask?.cancel()
+        let text = q
+        guard text.count >= 1 else {
+            files = []
+            searchingFiles = false
+            return
+        }
+        searchingFiles = true
+        searchTask = Task {
+            try? await Task.sleep(
+                nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
+            var allowed = CharacterSet.urlQueryAllowed
+            allowed.remove(charactersIn: "&=+")
+            let encoded = text.addingPercentEncoding(
+                withAllowedCharacters: allowed) ?? text
+            struct Payload: Decodable {
+                struct Row: Decodable { var name: String }
+                var items: [Row]?
+            }
+            let payload = try? await YangAPI.decode(
+                Payload.self,
+                "/tools/drive/api/list?q=" + encoded)
+            guard !Task.isCancelled else { return }
+            files = (payload?.items ?? [])
+                .prefix(8).map(\.name)
+            searchingFiles = false
         }
     }
 }

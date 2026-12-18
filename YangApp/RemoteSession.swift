@@ -438,8 +438,10 @@ final class RemoteSession: NSObject, ObservableObject {
         self.task = task
         task.resume()
         pingTimer?.invalidate()
-        // 2s ping doubles as keepalive and the latency readout.
-        let timer = Timer(timeInterval: 2, repeats: true) {
+        // 1s ping doubles as keepalive and the latency
+        // readout (fresher 延迟 number, faster dead-link
+        // detection; one ping in flight at a time).
+        let timer = Timer(timeInterval: 1, repeats: true) {
             [weak self] _ in
             Task { @MainActor in self?.sendPingNow() }
         }
@@ -467,7 +469,7 @@ final class RemoteSession: NSObject, ObservableObject {
     private func sendPingNow() {
         guard let task else { return }
         if let sentAt = pingInFlightAt,
-           Date().timeIntervalSince(sentAt) < 4 {
+           Date().timeIntervalSince(sentAt) < 2 {
             return
         }
         pingSeq += 1

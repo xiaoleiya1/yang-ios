@@ -314,6 +314,12 @@ struct WeatherEntry: TimelineEntry {
     var place: String = ""
     var temp: Double?
     var code: Int?
+    var feelsLike: Double?
+    var humidity: Int?
+    var rainProb: Int?
+    var hourly: [(String, Double, Int)] = []
+    var hi: Double?
+    var lo: Double?
     /// Location known but the weather fetch failed and no
     /// cached temperature exists — different from never
     /// having synced a location.
@@ -341,7 +347,7 @@ struct WeatherProvider: AppIntentTimelineProvider {
         let entry = await fetch(style: configuration.style)
         return Timeline(
             entries: [entry],
-            policy: .after(Date().addingTimeInterval(30 * 60)))
+            policy: .after(Date().addingTimeInterval(5 * 60)))
     }
 
     private func fetch(style: WeatherStyle) async -> WeatherEntry {
@@ -353,7 +359,11 @@ struct WeatherProvider: AppIntentTimelineProvider {
                                  place: location.place,
                                  temp: location.temp, code: location.code)
         let url = URL(string:
-            "https://api.open-meteo.com/v1/forecast?latitude=\(location.lat)&longitude=\(location.lng)&current=temperature_2m,weather_code&timezone=auto")!
+            "https://api.open-meteo.com/v1/forecast?latitude=\(location.lat)&longitude=\(location.lng)"
+            + "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code"
+            + "&hourly=temperature_2m,precipitation_probability,weather_code"
+            + "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+            + "&timeformat=unixtime&forecast_days=2&timezone=auto")!
         var request = URLRequest(url: url)
         request.timeoutInterval = 5
         if let (data, response) = try? await URLSession.shared.data(
@@ -364,6 +374,45 @@ struct WeatherProvider: AppIntentTimelineProvider {
            let current = object["current"] as? [String: Any] {
             entry.temp = current["temperature_2m"] as? Double
             entry.code = current["weather_code"] as? Int
+            entry.feelsLike =
+                current["apparent_temperature"] as? Double
+            entry.humidity =
+                current["relative_humidity_2m"] as? Int
+            let now = Date().timeIntervalSince1970
+            if let hourly = object["hourly"]
+                as? [String: Any],
+               let times = hourly["time"] as? [Double],
+               let temps = hourly["temperature_2m"]
+                as? [Double] {
+                let probs = hourly[
+                    "precipitation_probability"] as? [Int]
+                var rows: [(String, Double, Int)] = []
+                for i in times.indices
+                where times[i] >= now - 3600
+                    && i < temps.count {
+                    let hour = Calendar.current.component(
+                        .hour, from: Date(
+                            timeIntervalSince1970: times[i]))
+                    rows.append(("\(hour)时", temps[i],
+                                 (probs != nil
+                                  && i < probs!.count)
+                                 ? probs![i] : 0))
+                    if rows.count >= 5 { break }
+                }
+                entry.hourly = rows
+                entry.rainProb = rows.map(\.2).max()
+            }
+            if let daily = object["daily"] as? [String: Any] {
+                entry.hi = (daily["temperature_2m_max"]
+                    as? [Double])?.first
+                entry.lo = (daily["temperature_2m_min"]
+                    as? [Double])?.first
+                if entry.rainProb == nil {
+                    entry.rainProb = (daily[
+                        "precipitation_probability_max"]
+                        as? [Int])?.first
+                }
+            }
         } else if entry.temp == nil {
             entry.failed = true
         }
@@ -389,6 +438,16 @@ struct WeatherView: View {
     @Environment(\.widgetFamily) private var family
 
     var body: some View {
+        ZStack {
+            WeatherFX(code: entry.code, animated: false)
+            content
+        }
+        .widgetURL(YangLink.weather)
+        .widgetBackground()
+    }
+
+    private var content: some View {
+        HStack(alignment: .top, spacing: 12) {
         VStack(alignment: .leading, spacing: 4) {
             WidgetHeader(title: entry.place.isEmpty ? "天气" : entry.place,
                          symbol: "cloud.sun.fill")
@@ -442,12 +501,60 @@ struct WeatherView: View {
                     .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(YangTheme.secondary)
             }
+            Spacer(minLength: 0)
+            if family == .systemSmall {
+                detailLine
+            }
+        }
+        if family == .systemMedium {
+            // Right half: rain + hourly, never blank.
+            VStack(alignment: .leading, spacing: 5) {
+                detailLine
+                ForEach(Array(entry.hourly.prefix(4)
+                                .enumerated()),
+                        id: \.offset) { _, hour in
+                    HStack(spacing: 6) {
+                        Text(hour.0)
+                            .foregroundStyle(
+                                YangTheme.secondary)
+                        Spacer(minLength: 0)
+                        Text("\(Int(hour.1.rounded()))°")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(YangTheme.text)
+                        Text("\(hour.2)%")
+                            .foregroundStyle(
+                                YangTheme.accentSky)
+                            .frame(width: 36,
+                                   alignment: .trailing)
+                    }
+                    .font(.system(size: 12))
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity,
-               alignment: .leading)
-        .widgetURL(YangLink.weather)
-        .widgetBackground()
+               alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private var detailLine: some View {
+        let parts = [entry.rainProb.map { "降雨 \($0)%" },
+                     entry.feelsLike.map {
+                         "体感 \(Int($0.rounded()))°" },
+                     entry.humidity.map { "湿度 \($0)%" },
+                     (entry.hi != nil && entry.lo != nil)
+                        ? "\(Int(entry.lo!.rounded()))°~\(Int(entry.hi!.rounded()))°"
+                        : nil]
+            .compactMap { $0 }
+        if !parts.isEmpty {
+            Text(parts.joined(separator: " · "))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(YangTheme.secondary)
+                .lineLimit(2)
+        }
     }
 }
 
@@ -674,6 +781,9 @@ struct ServerEntry: TimelineEntry {
     var memory: Double?
     var disk: Double?
     var uptime: Int?
+    var load: Double?
+    var rxBps: Double?
+    var txBps: Double?
 }
 
 struct ServerProvider: AppIntentTimelineProvider {
@@ -697,7 +807,7 @@ struct ServerProvider: AppIntentTimelineProvider {
         let entry = await fetch(style: configuration.style)
         return Timeline(
             entries: [entry],
-            policy: .after(Date().addingTimeInterval(15 * 60)))
+            policy: .after(Date().addingTimeInterval(5 * 60)))
     }
 
     private func fetch(style: ServerStyle) async -> ServerEntry {
@@ -718,6 +828,12 @@ struct ServerProvider: AppIntentTimelineProvider {
             entry.memory = server["memory_used_percent"] as? Double
             entry.disk = server["disk_used_percent"] as? Double
             entry.uptime = server["uptime_seconds"] as? Int
+            entry.load = server["load1"] as? Double
+            if let network = object["network"]
+                as? [String: Any] {
+                entry.rxBps = network["rx_bps"] as? Double
+                entry.txBps = network["tx_bps"] as? Double
+            }
         }
         return entry
     }
@@ -761,12 +877,34 @@ struct ServerView: View {
                 }
             }
             if entry.online == true {
-                // Metrics in every size: the small widget used
-                // to show only 在线 over a large blank area.
-                HStack(spacing: family == .systemMedium ? 18 : 12) {
-                    metric("CPU", entry.cpu)
-                    metric("内存", entry.memory)
-                    metric("磁盘", entry.disk)
+                // Metrics in every size; medium adds bars +
+                // rates so the right half is never blank.
+                if family == .systemMedium {
+                    HStack(alignment: .top, spacing: 16) {
+                        VStack(alignment: .leading,
+                               spacing: 7) {
+                            metricBar("CPU", entry.cpu)
+                            metricBar("内存", entry.memory)
+                            metricBar("磁盘", entry.disk)
+                        }
+                        .frame(maxWidth: .infinity)
+                        VStack(alignment: .leading,
+                               spacing: 5) {
+                            rateLine("↓ 下载", entry.rxBps)
+                            rateLine("↑ 上传", entry.txBps)
+                            rateLine("负载", nil,
+                                     text: entry.load.map {
+                                         String(format: "%.2f",
+                                                $0) })
+                            Spacer(minLength: 0)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 12) {
+                        metric("CPU", entry.cpu)
+                        metric("内存", entry.memory)
+                        metric("磁盘", entry.disk)
+                    }
                 }
             } else {
                 Text(entry.online == false
@@ -783,6 +921,59 @@ struct ServerView: View {
                alignment: .topLeading)
         .widgetURL(YangLink.server)
         .widgetBackground()
+    }
+
+    private func metricBar(_ label: String,
+                           _ value: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(label).font(.system(size: 11))
+                    .foregroundStyle(YangTheme.secondary)
+                Spacer(minLength: 0)
+                Text(value.map { "\(Int($0.rounded()))%" }
+                     ?? "—")
+                    .font(.system(size: 12,
+                                  weight: .semibold))
+                    .foregroundStyle(YangTheme.text)
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(
+                        YangTheme.secondary.opacity(0.22))
+                    Capsule().fill(YangTheme.accent)
+                        .frame(width: geo.size.width
+                            * min(1, max(0,
+                                (value ?? 0) / 100)))
+                }
+            }
+            .frame(height: 4)
+        }
+    }
+
+    private func rateLine(_ label: String,
+                          _ bps: Double?,
+                          text: String? = nil) -> some View {
+        HStack(spacing: 6) {
+            Text(label).font(.system(size: 11))
+                .foregroundStyle(YangTheme.secondary)
+            Spacer(minLength: 0)
+            Text(text ?? bps.map {
+                    Self.rateText($0) } ?? "—")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(YangTheme.text)
+                .monospacedDigit()
+        }
+    }
+
+    static func rateText(_ bps: Double) -> String {
+        let units = ["B", "KB", "MB", "GB"]
+        var value = bps
+        var unit = 0
+        while value >= 1024, unit < units.count - 1 {
+            value /= 1024
+            unit += 1
+        }
+        return String(format: "%.1f %@/s", value, units[unit])
     }
 
     private func metric(_ label: String, _ value: Double?) -> some View {
@@ -805,6 +996,10 @@ struct GreetingEntry: TimelineEntry {
     var place: String = ""
     var temp: Double?
     var code: Int?
+    var rainProb: Int?
+    var feelsLike: Double?
+    var hi: Double?
+    var lo: Double?
 }
 
 struct GreetingProvider: TimelineProvider {
@@ -821,7 +1016,7 @@ struct GreetingProvider: TimelineProvider {
         Task {
             let entry = await fetch()
             completion(Timeline(entries: [entry],
-                policy: .after(Date().addingTimeInterval(30 * 60))))
+                policy: .after(Date().addingTimeInterval(15 * 60))))
         }
     }
     private func fetch() async -> GreetingEntry {
@@ -830,7 +1025,7 @@ struct GreetingProvider: TimelineProvider {
         }
         var entry = GreetingEntry(date: Date(), place: loc.place,
                                   temp: loc.temp, code: loc.code)
-        let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(loc.lat)&longitude=\(loc.lng)&current=temperature_2m,weather_code&timezone=auto")!
+        let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(loc.lat)&longitude=\(loc.lng)&current=temperature_2m,apparent_temperature,weather_code&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=1&timezone=auto")!
         var req = URLRequest(url: url); req.timeoutInterval = 5
         if let (data, resp) = try? await URLSession.shared.data(for: req),
            (resp as? HTTPURLResponse)?.statusCode == 200,
@@ -838,6 +1033,17 @@ struct GreetingProvider: TimelineProvider {
            let cur = obj["current"] as? [String: Any] {
             entry.temp = cur["temperature_2m"] as? Double
             entry.code = cur["weather_code"] as? Int
+            entry.feelsLike =
+                cur["apparent_temperature"] as? Double
+            if let daily = obj["daily"] as? [String: Any] {
+                entry.hi = (daily["temperature_2m_max"]
+                    as? [Double])?.first
+                entry.lo = (daily["temperature_2m_min"]
+                    as? [Double])?.first
+                entry.rainProb = (daily[
+                    "precipitation_probability_max"]
+                    as? [Int])?.first
+            }
         }
         return entry
     }
@@ -914,11 +1120,37 @@ struct GreetingWidgetView: View {
                 }
                 .font(.system(size: 13))
                 .foregroundStyle(YangTheme.secondary)
+                if family == .systemMedium {
+                    // Fill the right half with the day's
+                    // weather detail instead of blank glass.
+                    HStack(spacing: 10) {
+                        if let rain = entry.rainProb {
+                            Label("降雨 \(rain)%",
+                                  systemImage: "cloud.rain.fill")
+                        }
+                        if let feels = entry.feelsLike {
+                            Label("体感 \(Int(feels.rounded()))°",
+                                  systemImage: "thermometer.medium")
+                        }
+                        if let hi = entry.hi,
+                           let lo = entry.lo {
+                            Label("\(Int(lo.rounded()))°~\(Int(hi.rounded()))°",
+                                  systemImage: "arrow.up.arrow.down")
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(YangTheme.secondary)
+                    .lineLimit(1)
+                }
                 Spacer(minLength: 0)
             }
             .padding(14)
             .frame(maxWidth: .infinity, maxHeight: .infinity,
                    alignment: .topLeading)
+            .background {
+                WeatherFX(code: entry.code, animated: false)
+            }
             .widgetURL(URL(string: "yang://greeting")!)
             .widgetBackground()
         }
@@ -947,6 +1179,9 @@ struct AndroidEntry: TimelineEntry {
     var screenOn = false
     var locked = false
     var network = ""
+    var model = ""
+    var rxBps: Double?
+    var txBps: Double?
 }
 
 struct AndroidProvider: TimelineProvider {
@@ -967,7 +1202,7 @@ struct AndroidProvider: TimelineProvider {
             let entry = await fetch()
             completion(Timeline(
                 entries: [entry],
-                policy: .after(Date().addingTimeInterval(15 * 60))))
+                policy: .after(Date().addingTimeInterval(5 * 60))))
         }
     }
     private func fetch() async -> AndroidEntry {
@@ -987,6 +1222,10 @@ struct AndroidProvider: TimelineProvider {
             entry.screenOn = android["screen_on"] as? Bool ?? false
             entry.locked = android["locked"] as? Bool ?? false
             entry.network = android["network"] as? String ?? ""
+            entry.model = DeviceName.pretty(
+                android["model"] as? String ?? "")
+            entry.rxBps = android["rx_bps"] as? Double
+            entry.txBps = android["tx_bps"] as? Double
         }
         return entry
     }
@@ -1043,7 +1282,30 @@ struct AndroidWidgetView: View {
                 .font(.system(size: 12))
                 .foregroundStyle(YangTheme.secondary)
                 .lineLimit(2)
-            if family != .accessoryRectangular {
+            if family == .systemMedium {
+                // Right-filling detail row: model, rates,
+                // channel auto-choice note.
+                HStack(spacing: 12) {
+                    if !entry.model.isEmpty {
+                        Label(entry.model,
+                              systemImage: "smartphone")
+                    }
+                    if let rx = entry.rxBps {
+                        Label(ServerView.rateText(rx),
+                              systemImage: "arrow.down")
+                    }
+                    if let tx = entry.txBps {
+                        Label(ServerView.rateText(tx),
+                              systemImage: "arrow.up")
+                    }
+                    Spacer(minLength: 0)
+                    Text("点按控制 · 通道自动")
+                        .foregroundStyle(YangTheme.accent)
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(YangTheme.secondary)
+                .lineLimit(1)
+            } else if family != .accessoryRectangular {
                 Spacer(minLength: 0)
                 Text("点按控制安卓")
                     .font(.system(size: 12, weight: .medium))

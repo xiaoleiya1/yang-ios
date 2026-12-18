@@ -81,6 +81,9 @@ final class HomeStore: ObservableObject {
             case txBps = "tx_bps"
             case ageSeconds = "age_seconds"
         }
+        var displayModel: String {
+            DeviceName.pretty(model ?? "备用机")
+        }
         var networkText: String {
             switch network {
             case "wifi": return "WiFi"
@@ -172,9 +175,51 @@ final class HomeStore: ObservableObject {
 
     private struct HistoryPayload: Decodable { var items: [NotifyItem]? }
 
+    struct HourPoint: Identifiable {
+        var id: Double { at }
+        var at: Double
+        var temp: Double
+        var code: Int
+        var rainProb: Int?
+    }
+    struct DayPoint: Identifiable {
+        var id: Double { at }
+        var at: Double
+        var hi: Double
+        var lo: Double
+        var code: Int
+        var rainProb: Int?
+    }
+
     struct Weather {
         var temp: Double
         var code: Int
+        // Detail (Open-Meteo current/hourly/daily, 5.0).
+        var feelsLike: Double?
+        var humidity: Int?
+        var precipitation: Double?
+        var windSpeed: Double?
+        var windDirection: Int?
+        var pressure: Double?
+        var isDay: Bool?
+        var hourly: [HourPoint] = []
+        var daily: [DayPoint] = []
+        var sunrise: Date?
+        var sunset: Date?
+        /// Next-hours rain chance, for the card + widget.
+        var rainProbNext: Int? {
+            hourly.prefix(6).compactMap(\.rainProb).max()
+        }
+        var windText: String {
+            guard let windSpeed else { return "" }
+            let dirs = ["北", "东北", "东", "东南",
+                        "南", "西南", "西", "西北"]
+            let dir = windDirection.map {
+                dirs[Int((Double($0) / 45).rounded()) % 8]
+            } ?? ""
+            return dir + "风 "
+                + String(format: "%.0f", windSpeed) + " km/h"
+        }
         var word: String {
             switch code {
             case 0: return "晴"
@@ -264,11 +309,24 @@ final class HomeStore: ObservableObject {
     @Published var toolsOrder: [String] = []
     @Published var customTools: [CustomTool] = []
     @Published var history: [NotifyItem] = []
+    /// Unread = records newer than the last time the
+    /// notification sheet was opened. The app badge is
+    /// always this number (0 clears it) — never a stale
+    /// count the server or a foreground banner left behind.
+    @Published private(set) var unreadCount = 0
+    /// Notification sheet is on screen: fresh records
+    /// landing while it is open are already being read.
+    var notificationsSheetOpen = false
     /// Last history fetch failed; empty + failed reads as
     /// 读取失败 instead of a misleading 暂无通知.
     @Published var historyFailed = false
     @Published var weather: Weather?
     @Published var place = ""
+    /// User-picked weather region (name + coordinate),
+    /// persisted; nil = follow the phone's location.
+    @Published private(set) var weatherPlaceOverride: String? =
+        UserDefaults.standard.string(
+            forKey: "yang-weather-place-name")
     @Published var coordinate: CLLocationCoordinate2D?
     @Published var androidPaired: Bool?
     @Published var transient: String?
@@ -468,6 +526,30 @@ final class HomeStore: ObservableObject {
         }
     }
 
+    private var lastReadAt: Double {
+        get { UserDefaults.standard.double(
+            forKey: "yang-notify-last-read") }
+        set { UserDefaults.standard.set(
+            newValue, forKey: "yang-notify-last-read") }
+    }
+
+    /// Badge == unread, always. Called after every history
+    /// change so the icon can never disagree with the list.
+    func syncBadge() {
+        unreadCount = history.filter {
+            ($0.at ?? 0) > lastReadAt }.count
+        UIApplication.shared.applicationIconBadgeNumber =
+            unreadCount
+    }
+
+    /// Opening the notification sheet reads everything in
+    /// it: badge clears, and only newer records re-count.
+    func markNotificationsRead() {
+        lastReadAt = max(lastReadAt,
+                         history.map { $0.at ?? 0 }.max() ?? 0)
+        syncBadge()
+    }
+
     func fetchHistory() {
         Task {
             guard let payload = await fetch(
@@ -475,10 +557,22 @@ final class HomeStore: ObservableObject {
                     as: HistoryPayload.self) else {
                 historyFailed = true
                 YangAPI.diag("notify_history_load_failed")
+                // Offline cache keeps the last list (and a
+                // truthful badge) instead of an empty page.
+                if history.isEmpty { loadHistoryCache() }
+                syncBadge()
                 return
             }
             historyFailed = false
             history = payload.items ?? []
+            saveHistoryCache()
+            if notificationsSheetOpen {
+                markNotificationsRead()
+            } else {
+                syncBadge()
+            }
+            WidgetCenter.shared.reloadTimelines(
+                ofKind: "YangWidget")
             if let latest = history.first {
                 LiveActivityManager.shared.noteLatest(
                     title: latest.title ?? "YANG",
@@ -753,6 +847,38 @@ final class HomeStore: ObservableObject {
         ])
     }
 
+    private func saveHistoryCache() {
+        let rows: [[String: Any]] = history.prefix(60).map {
+            ["title": $0.title ?? "", "body": $0.body ?? "",
+             "icon": $0.icon ?? "", "avatar": $0.avatar ?? "",
+             "at": $0.at ?? 0, "source": $0.source ?? "",
+             "url": $0.url ?? ""]
+        }
+        if let data = try? JSONSerialization.data(
+            withJSONObject: rows) {
+            UserDefaults.standard.set(
+                data, forKey: "yang-notify-cache")
+        }
+    }
+
+    private func loadHistoryCache() {
+        guard let data = UserDefaults.standard.data(
+                forKey: "yang-notify-cache"),
+              let rows = try? JSONSerialization.jsonObject(
+                with: data) as? [[String: Any]] else { return }
+        history = rows.map { row in
+            var item = NotifyItem()
+            item.title = row["title"] as? String
+            item.body = row["body"] as? String
+            item.icon = row["icon"] as? String
+            item.avatar = row["avatar"] as? String
+            item.at = (row["at"] as? NSNumber)?.doubleValue
+            item.source = row["source"] as? String
+            item.url = row["url"] as? String
+            return item
+        }
+    }
+
     func clearHistory() {
         Task {
             // Only clear locally once the server confirms;
@@ -769,6 +895,10 @@ final class HomeStore: ObservableObject {
             if ok {
                 history = []
                 historyFailed = false
+                lastReadAt = Date().timeIntervalSince1970
+                UserDefaults.standard.removeObject(
+                    forKey: "yang-notify-cache")
+                syncBadge()
                 showTransient("通知记录已清空")
             } else {
                 showTransient("清空失败，检查网络后重试")
@@ -852,6 +982,15 @@ final class HomeStore: ObservableObject {
     /// over 30 minutes old, and keep the displayed weather/place
     /// unless the phone actually moved (>500 m).
     func startLocation() {
+        if let override = weatherOverrideCoordinate() {
+            // A picked region wins over GPS until cleared.
+            if coordinate == nil
+                || abs((coordinate?.latitude ?? 0)
+                       - override.latitude) > 0.001 {
+                loadWeather(at: override, announce: false)
+            }
+            return
+        }
         if let cache = locationCache {
             apply(cache)
             // Even a fresh cache goes to the server once per
@@ -930,6 +1069,89 @@ final class HomeStore: ObservableObject {
         }
     }
 
+    private func weatherOverrideCoordinate()
+        -> CLLocationCoordinate2D? {
+        let lat = UserDefaults.standard.double(
+            forKey: "yang-weather-place-lat")
+        let lng = UserDefaults.standard.double(
+            forKey: "yang-weather-place-lng")
+        guard weatherPlaceOverride != nil,
+              lat != 0 || lng != 0 else { return nil }
+        return CLLocationCoordinate2D(latitude: lat,
+                                      longitude: lng)
+    }
+
+    /// Pick a weather region by search result; persisted
+    /// and used by the card, sheet and widgets (reported
+    /// to the server like a GPS fix).
+    func setWeatherPlace(name: String, lat: Double,
+                         lng: Double) {
+        weatherPlaceOverride = name
+        place = name
+        UserDefaults.standard.set(
+            name, forKey: "yang-weather-place-name")
+        UserDefaults.standard.set(
+            lat, forKey: "yang-weather-place-lat")
+        UserDefaults.standard.set(
+            lng, forKey: "yang-weather-place-lng")
+        loadWeather(at: CLLocationCoordinate2D(
+            latitude: lat, longitude: lng), announce: false)
+        showTransient("天气地区：" + name)
+    }
+
+    func clearWeatherPlace() {
+        weatherPlaceOverride = nil
+        for key in ["yang-weather-place-name",
+                    "yang-weather-place-lat",
+                    "yang-weather-place-lng"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        showTransient("天气地区：跟随定位")
+        startLocation()
+    }
+
+    struct PlaceResult: Identifiable {
+        var id: String { name + "\(lat),\(lng)" }
+        var name: String
+        var detail: String
+        var lat: Double
+        var lng: Double
+    }
+
+    /// Region search (Open-Meteo geocoding, Chinese names).
+    func searchPlaces(_ query: String) async -> [PlaceResult] {
+        let text = query.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty,
+              let encoded = text.addingPercentEncoding(
+                withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string:
+                "https://geocoding-api.open-meteo.com/v1/search?name="
+                + encoded + "&count=6&language=zh&format=json")
+        else { return [] }
+        struct Payload: Decodable {
+            struct Row: Decodable {
+                var name: String
+                var latitude: Double
+                var longitude: Double
+                var admin1: String?
+                var country: String?
+            }
+            var results: [Row]?
+        }
+        guard let payload = await fetch(
+            URLRequest(url: url), as: Payload.self)
+        else { return [] }
+        return (payload.results ?? []).map { row in
+            PlaceResult(
+                name: row.name,
+                detail: [row.admin1, row.country]
+                    .compactMap { $0 }
+                    .filter { !$0.isEmpty && $0 != row.name }
+                    .joined(separator: " · "),
+                lat: row.latitude, lng: row.longitude)
+        }
+    }
+
     private func loadWeather(at coordinate: CLLocationCoordinate2D,
                              announce: Bool) {
         self.coordinate = coordinate
@@ -938,12 +1160,59 @@ final class HomeStore: ObservableObject {
                 struct Current: Decodable {
                     var temperature: Double
                     var code: Int
+                    var feelsLike: Double?
+                    var humidity: Int?
+                    var precipitation: Double?
+                    var isDay: Int?
+                    var windSpeed: Double?
+                    var windDirection: Int?
+                    var pressure: Double?
                     enum CodingKeys: String, CodingKey {
                         case temperature = "temperature_2m"
                         case code = "weather_code"
+                        case feelsLike = "apparent_temperature"
+                        case humidity = "relative_humidity_2m"
+                        case precipitation
+                        case isDay = "is_day"
+                        case windSpeed = "wind_speed_10m"
+                        case windDirection = "wind_direction_10m"
+                        case pressure = "surface_pressure"
+                    }
+                }
+                struct Hourly: Decodable {
+                    var time: [Double]
+                    var temperature: [Double?]
+                    var code: [Int?]
+                    var rainProb: [Int?]?
+                    enum CodingKeys: String, CodingKey {
+                        case time
+                        case temperature = "temperature_2m"
+                        case code = "weather_code"
+                        case rainProb =
+                            "precipitation_probability"
+                    }
+                }
+                struct Daily: Decodable {
+                    var time: [Double]
+                    var code: [Int?]
+                    var hi: [Double?]
+                    var lo: [Double?]
+                    var rainProb: [Int?]?
+                    var sunrise: [Double?]?
+                    var sunset: [Double?]?
+                    enum CodingKeys: String, CodingKey {
+                        case time
+                        case code = "weather_code"
+                        case hi = "temperature_2m_max"
+                        case lo = "temperature_2m_min"
+                        case rainProb =
+                            "precipitation_probability_max"
+                        case sunrise, sunset
                     }
                 }
                 var current: Current?
+                var hourly: Hourly?
+                var daily: Daily?
             }
             struct PlacePayload: Decodable {
                 var city: String?
@@ -951,7 +1220,11 @@ final class HomeStore: ObservableObject {
                 var principalSubdivision: String?
             }
             let weatherURL = URL(string:
-                "https://api.open-meteo.com/v1/forecast?latitude=\(coordinate.latitude)&longitude=\(coordinate.longitude)&current=temperature_2m,weather_code&timezone=auto")!
+                "https://api.open-meteo.com/v1/forecast?latitude=\(coordinate.latitude)&longitude=\(coordinate.longitude)"
+                + "&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure"
+                + "&hourly=temperature_2m,precipitation_probability,weather_code"
+                + "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset"
+                + "&timeformat=unixtime&forecast_days=7&timezone=auto")!
             let placeURL = URL(string:
                 "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=\(coordinate.latitude)&longitude=\(coordinate.longitude)&localityLanguage=zh")!
             async let weatherPayload = fetch(URLRequest(url: weatherURL),
@@ -961,10 +1234,65 @@ final class HomeStore: ObservableObject {
             let (weatherResult, placeResult) =
                 await (weatherPayload, placePayload)
             if let current = weatherResult?.current {
-                weather = Weather(temp: current.temperature,
-                                  code: current.code)
+                var detail = Weather(temp: current.temperature,
+                                     code: current.code)
+                detail.feelsLike = current.feelsLike
+                detail.humidity = current.humidity
+                detail.precipitation = current.precipitation
+                detail.windSpeed = current.windSpeed
+                detail.windDirection = current.windDirection
+                detail.pressure = current.pressure
+                detail.isDay = current.isDay.map { $0 == 1 }
+                let now = Date().timeIntervalSince1970
+                if let hourly = weatherResult?.hourly {
+                    detail.hourly = hourly.time.indices
+                        .compactMap { i in
+                            guard hourly.time[i] >= now - 3600,
+                                  i < hourly.temperature.count,
+                                  let temp =
+                                    hourly.temperature[i]
+                            else { return nil }
+                            return HourPoint(
+                                at: hourly.time[i], temp: temp,
+                                code: (i < hourly.code.count
+                                    ? hourly.code[i] : nil) ?? 3,
+                                rainProb: hourly.rainProb
+                                    .flatMap {
+                                        i < $0.count ? $0[i] : nil
+                                    })
+                        }
+                        .prefix(24).map { $0 }
+                }
+                if let daily = weatherResult?.daily {
+                    detail.daily = daily.time.indices
+                        .compactMap { i in
+                            guard i < daily.hi.count,
+                                  i < daily.lo.count,
+                                  let hi = daily.hi[i],
+                                  let lo = daily.lo[i]
+                            else { return nil }
+                            return DayPoint(
+                                at: daily.time[i], hi: hi, lo: lo,
+                                code: (i < daily.code.count
+                                    ? daily.code[i] : nil) ?? 3,
+                                rainProb: daily.rainProb
+                                    .flatMap {
+                                        i < $0.count ? $0[i] : nil
+                                    })
+                        }
+                    if let rise = daily.sunrise?.first ?? nil {
+                        detail.sunrise = Date(
+                            timeIntervalSince1970: rise)
+                    }
+                    if let set = daily.sunset?.first ?? nil {
+                        detail.sunset = Date(
+                            timeIntervalSince1970: set)
+                    }
+                }
+                weather = detail
             }
-            let name = placeResult?.city ?? placeResult?.locality
+            let name = weatherPlaceOverride
+                ?? placeResult?.city ?? placeResult?.locality
                 ?? placeResult?.principalSubdivision ?? ""
             if !name.isEmpty { place = name }
             // Both lookups failed: do not stamp the old

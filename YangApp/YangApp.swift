@@ -19,6 +19,21 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        // Notification actions: 打开 jumps to the record's
+        // page, 已读 clears the badge without opening.
+        let open = UNNotificationAction(
+            identifier: "yang.open", title: "打开",
+            options: [.foreground])
+        let read = UNNotificationAction(
+            identifier: "yang.read", title: "已读",
+            options: [])
+        UNUserNotificationCenter.current()
+            .setNotificationCategories([
+                UNNotificationCategory(
+                    identifier: "yang.notify",
+                    actions: [open, read],
+                    intentIdentifiers: [], options: [])
+            ])
         // Notification channel defaults to Bark; no APNs
         // registration, no queue polling, no keep-alive in
         // either Bark or YANG mode (2026-12-18).
@@ -49,9 +64,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
-        // Opening the app: pull anything queued, refresh the widget
-        // once, and clear the badge the notifications accumulated.
-        application.applicationIconBadgeNumber = 0
+        // Opening the app refreshes the widget; the badge is
+        // NOT cleared here — HomeStore.syncBadge() sets it
+        // to the real unread count after the history fetch,
+        // and opening the notification sheet marks read.
+        // (Clearing blindly here was why the badge and the
+        // actual notifications disagreed.)
         WidgetCenter.shared.reloadAllTimelines()
         Task { @MainActor in FirstStatusStore.shared.start() }
     }
@@ -66,7 +84,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             defaults: ["yang-notifications-on": true])
         guard UserDefaults.standard.bool(
             forKey: "yang-notifications-on") else { return [] }
-        return [.banner, .sound, .badge]
+        // No .badge in the foreground: the payload badge is
+        // a constant, HomeStore owns the real unread count.
+        return [.banner, .sound]
     }
 
     // Tapping a notification routes to the matching native screen.
@@ -76,6 +96,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
+        if response.actionIdentifier == "yang.read" {
+            // 已读 action: badge clears, app stays closed.
+            // HomeStore re-syncs from last-read on next open
+            // via the timestamp parked here.
+            UserDefaults.standard.set(
+                Date().timeIntervalSince1970,
+                forKey: "yang-notify-last-read")
+            await MainActor.run {
+                UIApplication.shared
+                    .applicationIconBadgeNumber = 0
+            }
+            return
+        }
         let urlString = response.notification.request.content
             .userInfo["url"] as? String
         let url = urlString.flatMap(URL.init(string:))

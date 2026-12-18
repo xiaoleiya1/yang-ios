@@ -221,9 +221,13 @@ struct AccountingView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: YangLayout.gap) {
                     header
+                    quoteCard
                     summaryCard
+                    insightCard
+                    weekBars
                     categoryBars
                     list
+                    shortcutHelp
                 }
                 .padding(.horizontal, YangLayout.margin)
                 .padding(.bottom, 110)
@@ -344,8 +348,7 @@ struct AccountingView: View {
             Spacer(minLength: 18)
         }
         .padding(18)
-        .background(YangTheme.cardFill,
-                    in: RoundedRectangle(cornerRadius: YangLayout.radiusHero))
+        .glassCard(radius: YangLayout.radiusHero)
         .padding(.horizontal, 2)
     }
 
@@ -359,6 +362,137 @@ struct AccountingView: View {
                 .foregroundStyle(color)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Personalized daily line: reads today's numbers,
+    /// not a generic slogan rotation.
+    private var quoteText: String {
+        let todayOut = sum(todayEntries, "expense")
+        let todayIn = sum(todayEntries, "income")
+        let day = Calendar.current.component(.day, from: Date())
+        if todayIn > 0, todayOut == 0 {
+            return "今天只进不出，钱在替你上班。"
+        }
+        if todayOut == 0 {
+            return ["今天还没花钱，钱包很安静。",
+                    "不花钱的日子，也是一种收入。",
+                    "记一笔，或者享受零支出的今天。"][day % 3]
+        }
+        if expense > 0, income > 0, expense > income {
+            return "本月支出已超过收入，下一笔先想三秒。"
+        }
+        if todayOut >= 200 {
+            return "今天花得不少，明天对钱包温柔一点。"
+        }
+        return ["每一笔都记下来，月底不猜账。",
+                "小钱记清楚，大钱才留得住。",
+                "花得明白，比花得少更重要。"][day % 3]
+    }
+
+    private var quoteCard: some View {
+        HStack(spacing: 12) {
+            YangMark(size: 34)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(quoteText)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(YangTheme.text)
+                Text("本月已记 \(Set(monthEntries.map {
+                        Calendar.current.startOfDay(for: $0.date)
+                     }).count) 天 · 共 \(monthEntries.count) 笔")
+                    .font(.caption)
+                    .foregroundStyle(YangTheme.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(16)
+        .glassCard(radius: YangLayout.radiusCard)
+    }
+
+    private var insightCard: some View {
+        let days = max(Calendar.current.component(
+            .day, from: Date()), 1)
+        let daily = expense / Double(days)
+        let biggest = monthEntries
+            .filter { $0.type != "income" }
+            .max { $0.amount < $1.amount }
+        return HStack(spacing: 12) {
+            insight("日均支出", money(daily))
+            insight("最大一笔", biggest.map {
+                money($0.amount) } ?? "—")
+            insight("结余率", income > 0
+                ? "\(Int((income - expense) / income * 100))%"
+                : "—")
+        }
+    }
+
+    private func insight(_ title: String,
+                         _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption)
+                .foregroundStyle(YangTheme.secondary)
+            Text(value)
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(YangTheme.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .glassCard(radius: YangLayout.radiusCard)
+    }
+
+    /// Last 7 days of spending as glass bars.
+    private var weekBars: some View {
+        let cal = Calendar.current
+        let days: [(String, Double)] = (0..<7).reversed()
+            .map { offset in
+                let date = cal.date(
+                    byAdding: .day, value: -offset,
+                    to: Date()) ?? Date()
+                let total = store.data.entries
+                    .filter { $0.type != "income"
+                        && cal.isDate($0.date,
+                                      inSameDayAs: date) }
+                    .reduce(0) { $0 + $1.amount }
+                let label = offset == 0 ? "今"
+                    : "\(cal.component(.day, from: date))"
+                return (label, total)
+            }
+        let peak = max(days.map(\.1).max() ?? 1, 1)
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("近 7 天支出").font(.headline)
+                .foregroundStyle(YangTheme.text)
+            HStack(alignment: .bottom, spacing: 10) {
+                ForEach(Array(days.enumerated()),
+                        id: \.offset) { _, day in
+                    VStack(spacing: 6) {
+                        Text(day.1 > 0
+                             ? "\(Int(day.1))" : "")
+                            .font(.caption2)
+                            .foregroundStyle(
+                                YangTheme.secondary)
+                            .lineLimit(1)
+                        RoundedRectangle(cornerRadius: 6,
+                                         style: .continuous)
+                            .fill(LinearGradient(
+                                colors: [YangTheme.sky,
+                                         YangTheme.mint],
+                                startPoint: .top,
+                                endPoint: .bottom))
+                            .frame(height: max(
+                                6, 64 * day.1 / peak))
+                        Text(day.0)
+                            .font(.caption2)
+                            .foregroundStyle(
+                                YangTheme.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .animation(YangMotion.spring, value: peak)
+        }
+        .padding(16)
+        .glassCard(radius: YangLayout.radiusCard)
     }
 
     @ViewBuilder private var categoryBars: some View {
@@ -387,9 +521,7 @@ struct AccountingView: View {
                 }
             }
             .padding(18)
-            .background(YangTheme.cardFill,
-                        in: RoundedRectangle(
-                            cornerRadius: YangLayout.radiusCard))
+            .glassCard(radius: YangLayout.radiusCard)
         }
     }
 
@@ -442,9 +574,7 @@ struct AccountingView: View {
                     }
                 }
                 .padding(16)
-                .background(YangTheme.cardFill,
-                            in: RoundedRectangle(
-                                cornerRadius: YangLayout.radiusCard))
+                .glassCard(radius: YangLayout.radiusCard)
             }
         }
     }
@@ -457,25 +587,67 @@ struct AccountingView: View {
                 .foregroundStyle(YangTheme.secondary)
         }
         .padding(16)
-        .background(YangTheme.cardFill,
-                    in: RoundedRectangle(cornerRadius: YangLayout.radiusCard))
+        .glassCard(radius: YangLayout.radiusCard)
     }
 
+    /// Floating glass capsule: 记 / 收 with a springy
+    /// press morph, hovering over the list.
     private var addButton: some View {
-        HStack(spacing: 12) {
-            Button { addType = "expense"; showAdd = true } label: {
-                Text("记").font(.headline).foregroundStyle(YangTheme.onAccent)
-                    .frame(maxWidth: .infinity).padding(.vertical, 16)
-                    .background(YangTheme.accent, in: Capsule())
+        YangGlassContainer(spacing: 12) {
+            HStack(spacing: 0) {
+                capsuleHalf("记", symbol: "minus",
+                            prominent: true) {
+                    addType = "expense"
+                    showAdd = true
+                }
+                capsuleHalf("收", symbol: "plus",
+                            prominent: false) {
+                    addType = "income"
+                    showAdd = true
+                }
             }
-            Button { addType = "income"; showAdd = true } label: {
-                Text("收").font(.headline).foregroundStyle(YangTheme.text)
-                    .frame(maxWidth: .infinity).padding(.vertical, 16)
-                    .background(YangTheme.cardFill, in: Capsule())
-            }
+            .padding(5)
+            .glassCard(radius: 32)
+            .shadow(color: YangTheme.sky.opacity(0.25),
+                    radius: 18, y: 8)
         }
-        .padding(.horizontal, YangLayout.margin)
-        .padding(.bottom, 26)
+        .padding(.horizontal, 44)
+        .padding(.bottom, 22)
+    }
+
+    private func capsuleHalf(
+        _ title: String, symbol: String,
+        prominent: Bool,
+        action: @escaping () -> Void) -> some View {
+        Button {
+            YangAPI.haptic()
+            action()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 13,
+                                  weight: .bold))
+                Text(title).font(.headline)
+            }
+            .foregroundStyle(prominent
+                             ? YangTheme.onAccent
+                             : YangTheme.text)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+            .background {
+                if prominent {
+                    Capsule(style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [YangTheme.sky,
+                                     YangTheme.mintStrong],
+                            startPoint: .leading,
+                            endPoint: .trailing))
+                }
+            }
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(PressSpringStyle())
+        .accessibilityLabel(prominent ? "记支出" : "记收入")
     }
 
     private var monthText: String {
@@ -670,5 +842,18 @@ struct CategoryManageView: View {
         let name = text.trimmingCharacters(in: .whitespaces)
         if !name.isEmpty, !list.contains(name) { list.append(name) }
         text = ""
+    }
+}
+
+
+/// Springy press: scale down + slight lift on release,
+/// the floating capsule's signature motion.
+struct PressSpringStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .animation(.spring(response: 0.32,
+                               dampingFraction: 0.62),
+                       value: configuration.isPressed)
     }
 }

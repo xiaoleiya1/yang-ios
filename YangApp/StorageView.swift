@@ -54,6 +54,8 @@ struct StorageView: View {
     @State private var indexError = ""
     @State private var viewerItem: StorageItem?
     @State private var loadGeneration = 0
+    @State private var verifying = false
+    @State private var verifyText = ""
 
     private let pageSize = 120
 
@@ -325,6 +327,25 @@ struct StorageView: View {
                         .font(.footnote)
                         .foregroundStyle(YangTheme.secondary)
                 }
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await verifyBackup() }
+                    } label: {
+                        Label(verifying ? "校验中…" : "校验备份",
+                              systemImage: "checkmark.shield")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(YangTheme.accent)
+                    .disabled(verifying)
+                    if !verifyText.isEmpty {
+                        Text(verifyText)
+                            .font(.caption)
+                            .foregroundStyle(
+                                YangTheme.secondary)
+                            .lineLimit(2)
+                    }
+                }
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -448,6 +469,30 @@ struct StorageView: View {
             }
         }
         return result
+    }
+
+    /// Backup verification: re-read status + index and
+    /// cross-check counts and queue, plain verdict.
+    @MainActor
+    private func verifyBackup() async {
+        verifying = true
+        verifyText = ""
+        await loadStatus(silent: true)
+        await loadIndex(reset: true)
+        var parts: [String] = []
+        if let count = status?.itemCount {
+            parts.append("已备份 \(count) 项")
+        }
+        parts.append("索引共 \(total) 项")
+        if let queue = status?.queueCount {
+            parts.append(queue == 0
+                ? "队列已清空" : "待同步 \(queue) 个")
+        }
+        parts.append(status?.online == true
+            ? "电脑在线" : "电脑离线")
+        verifyText = parts.joined(separator: " · ")
+        verifying = false
+        YangAPI.diag("storage_verify_done", verifyText)
     }
 
     // MARK: - Loading

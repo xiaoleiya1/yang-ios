@@ -118,7 +118,8 @@ struct RemoteView: View {
             if let device {
                 OngoingStore.shared.set(
                     id: "streaming", title: "远程投屏",
-                    detail: device.name, priority: 60,
+                    detail: DeviceName.pretty(device.name),
+                    priority: 60,
                     route: "remote")
             } else {
                 OngoingStore.shared.end(id: "streaming")
@@ -127,7 +128,12 @@ struct RemoteView: View {
         .sheet(item: $sheet) { sheet in
             switch sheet {
             case .share(let device):
-                ShareLinkSheet(device: device, toast: toast) {
+                ShareLinkSheet(
+                    device: device, toast: toast,
+                    existing: shares,
+                    onRevoke: { share in
+                        Task { await revokeShare(share) }
+                    }) {
                     Task { await loadShares() }
                 }
                 .yangThemeScheme()
@@ -243,6 +249,14 @@ struct RemoteView: View {
                         top: 6, leading: YangLayout.margin,
                         bottom: 6, trailing: YangLayout.margin))
                     .swipeActions(edge: .trailing) {
+                        if device.kind == "android" {
+                            Button {
+                                showAndroidControl = true
+                            } label: {
+                                Label("安卓控制",
+                                      systemImage: "smartphone")
+                            }.tint(YangTheme.accentSky)
+                        }
                         Button {
                             remarkTarget = device
                             remarkText = remarks[device.id] ?? ""
@@ -259,33 +273,20 @@ struct RemoteView: View {
                     .listRowInsets(EdgeInsets(
                         top: 6, leading: YangLayout.margin,
                         bottom: 6, trailing: YangLayout.margin))
-            }
-            if !shares.isEmpty {
-                Section("分享链接") {
-                    ForEach(shares) { share in shareRow(share) }
-                }
-            }
-            Section {
-                Button { showAndroidControl = true } label: {
-                    HStack(spacing: 12) {
-                        deviceIcon("smartphone")
-                        Text("安卓控制")
-                            .foregroundStyle(YangTheme.text)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(YangTheme.secondary)
+                    .swipeActions(edge: .trailing) {
+                        if device.isAndroid {
+                            Button {
+                                showAndroidControl = true
+                            } label: {
+                                Label("安卓控制",
+                                      systemImage: "smartphone")
+                            }.tint(YangTheme.accentSky)
+                        }
                     }
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(
-                    top: 6, leading: YangLayout.margin,
-                    bottom: 6, trailing: YangLayout.margin))
             }
+            // Devices only (5.0): 分享/备注/安卓控制 live
+            // in the left-swipe actions; existing share
+            // links are managed inside the share sheet.
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -346,7 +347,8 @@ struct RemoteView: View {
             deviceIcon(device.kind == "android" ? "iphone" : "display")
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text(remarks[device.id] ?? device.name)
+                    Text(remarks[device.id]
+                         ?? DeviceName.pretty(device.name))
                         .font(.headline)
                         .foregroundStyle(YangTheme.text)
                         .lineLimit(1)
@@ -356,11 +358,11 @@ struct RemoteView: View {
                     Circle()
                         .fill(YangTheme.accent)
                         .frame(width: 7, height: 7)
-                    Text(deviceSubtitle(device))
+                    Text(deviceSubtitle(device,
+                                        direct: direct != nil))
                         .font(.caption)
                         .foregroundStyle(YangTheme.secondary)
                         .lineLimit(1)
-                    if direct != nil { lanMark }
                 }
             }
             Spacer()
@@ -393,7 +395,7 @@ struct RemoteView: View {
                 deviceIcon(device.isAndroid ? "iphone" : "display")
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text(device.name)
+                        Text(DeviceName.pretty(device.name))
                             .font(.headline)
                             .foregroundStyle(YangTheme.text)
                             .lineLimit(1)
@@ -402,7 +404,9 @@ struct RemoteView: View {
                         Circle()
                             .fill(YangTheme.accent)
                             .frame(width: 7, height: 7)
-                        Text((device.isAndroid ? "安卓" : "Windows")
+                        Text((device.isAndroid
+                              ? "安卓 · 局域网 · ADB"
+                              : "Windows · 局域网直连")
                              + " · " + device.host)
                             .font(.caption)
                             .foregroundStyle(YangTheme.secondary)
@@ -448,8 +452,21 @@ struct RemoteView: View {
         return lanTwins.count == 1 ? lanTwins.first : nil
     }
 
-    private func deviceSubtitle(_ device: RemoteSession.Device) -> String {
-        var parts = [device.kindLabel, device.stateLabel]
+    private func deviceSubtitle(
+        _ device: RemoteSession.Device,
+        direct: Bool) -> String {
+        // Live channel: LAN = ADB direct for Android,
+        // off-LAN = 无障碍 through the relay (still
+        // controllable). Windows: 直连 / 中转.
+        let channel: String
+        if device.kind == "android" {
+            channel = direct ? "局域网 · ADB"
+                             : "非局域网 · 无障碍"
+        } else {
+            channel = direct ? "局域网直连" : "服务器中转"
+        }
+        var parts = [device.kindLabel, channel,
+                     device.stateLabel]
         if let w = device.screenW, let h = device.screenH, w > 0 {
             parts.append("\(w)×\(h)")
         }
@@ -577,6 +594,13 @@ private struct RemoteViewer: View {
     var toast: ToastCenter
 
     @State private var showSideChrome = false
+    /// Fullscreen: picture fills the whole display,
+    /// status bar hidden, rail collected to the side
+    /// edge (swipe in to show, swipe back / timeout to
+    /// collect). Normal mode keeps the picture below the
+    /// status bar, anchored low, as large as fits.
+    @State private var isFullscreen = false
+    @State private var wakeSentFor: String?
     @State private var sideChromeHideTask: Task<Void, Never>?
     /// Left button currently held by a long-press drag.
     @State private var mouseDown = false
@@ -636,37 +660,47 @@ private struct RemoteViewer: View {
 
     var body: some View {
         ZStack {
-            // Picture hard left; the leftover right strip is
-            // the Android control rail (status / back / home /
-            // recents / unlock / keyboard / zoom / disconnect)
-            // instead of dead black bar (2026-12-18).
-            HStack(spacing: 8) {
+            // Picture hard left; the narrow icon rail on
+            // the right is the Android control strip
+            // instead of dead black bar. In fullscreen the
+            // rail collects to the edge and the picture
+            // fills the display.
+            HStack(spacing: isFullscreen ? 0 : 6) {
                 screen
-                if connectingIsAndroid {
-                    androidRail.frame(width: 64)
+                if connectingIsAndroid, !isFullscreen {
+                    androidRail.frame(width: 48)
                 }
             }
             VStack(spacing: 0) {
-                if !connectingIsAndroid { topCapsule }
+                if !isFullscreen {
+                    topStatusRow
+                        .padding(.horizontal, 8)
+                    if !connectingIsAndroid {
+                        topCapsule.padding(.top, 6)
+                    }
+                }
                 Spacer(minLength: 0)
                 if showKeyboard {
                     keyboardPanel
                 }
             }
-            .padding(.top, 6)
+            .padding(.top, 4)
             .zIndex(2)
-            if !connectingIsAndroid {
+            if isFullscreen {
+                fullscreenChrome.zIndex(3)
+            } else if !connectingIsAndroid {
                 sideChrome.zIndex(3)
             }
         }
-        // Not fullscreen (2026-12-18): the picture stays
-        // inside the safe area so it never covers the
-        // iPhone status bar, and sits a little higher at
-        // the bottom so taps near the remote screen's
-        // bottom edge don't hit the home indicator.
-        .padding(.top, 2)
-        .padding(.bottom, 16)
-        .statusBarHidden(false)
+        // Normal mode: below the status bar, anchored low,
+        // as large as fits, no black bars. Fullscreen:
+        // edge to edge, status bar hidden.
+        .padding(.top, isFullscreen ? 0 : 2)
+        .padding(.bottom, isFullscreen ? 0 : 8)
+        .ignoresSafeArea(isFullscreen ? .all : [],
+                         edges: .all)
+        .statusBarHidden(isFullscreen)
+        .animation(YangMotion.spring, value: isFullscreen)
         .onDisappear {
             sideChromeHideTask?.cancel()
             // Never leave the Windows button held down
@@ -695,13 +729,18 @@ private struct RemoteViewer: View {
             .presentationDetents([.medium])
             .yangThemeScheme()
         }
-        .task { await checkControl() }
+        .task {
+            await checkControl()
+            wakeAndroidIfNeeded()
+        }
         .onChange(of: session.connected?.id) { _ in
             // Per-session state: typed-text diff, sticky
             // modifiers, zoom, cursor, and the display-size
             // request (a fresh connection needs it re-sent
             // even at the same orientation).
             modifiers = []
+            wakeSentFor = nil
+            wakeAndroidIfNeeded()
             zoomScale = 1
             zoomOffset = .zero
             cursorPos = (0.5, 0.5)
@@ -761,6 +800,163 @@ private struct RemoteViewer: View {
     /// Android: magnify / unlock -- home lives in the bottom
     /// capsule only. Windows: magnify / Windows key (2x2
     /// window grid) / keyboard.
+    /// One top row: online dot + channel + resolution +
+    /// fps/latency on the left, red double-circle
+    /// disconnect at the top-right.
+    private var topStatusRow: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(session.frame == nil
+                          ? Color.orange : Color.green)
+                    .frame(width: 8, height: 8)
+                Text(session.frame == nil ? "连接中" : "在线")
+                    .font(.caption.weight(.semibold))
+                Text(channelText)
+                    .font(.caption)
+                    .foregroundStyle(remoteInk.opacity(0.65))
+                if let w = device?.screenW,
+                   let h = device?.screenH, w > 0 {
+                    Text("\(w)×\(h)")
+                        .font(.caption)
+                        .foregroundStyle(
+                            remoteInk.opacity(0.65))
+                        .monospacedDigit()
+                }
+                if !session.statsText.isEmpty {
+                    Text(session.statsText)
+                        .font(.caption)
+                        .foregroundStyle(
+                            remoteInk.opacity(0.65))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+            }
+            .foregroundStyle(remoteInk)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(remoteGlass(Capsule(
+                style: .continuous)))
+            Spacer(minLength: 0)
+            disconnectButton
+        }
+    }
+
+    /// Live control channel. Android on LAN = ADB direct;
+    /// off LAN (cellular included) = 无障碍 through the
+    /// relay, still fully controllable. The session mode
+    /// is the truth while connected; before that the
+    /// Bonjour presence predicts the auto choice.
+    private var channelText: String {
+        if connectingIsAndroid {
+            if device != nil {
+                return session.mode == .lan
+                    ? "局域网 · ADB" : "非局域网 · 无障碍"
+            }
+            return LANManager.shared.androidChannelText
+        }
+        return session.mode == .lan
+            ? "局域网直连" : "服务器中转"
+    }
+
+    /// Red double-circle disconnect, top-right.
+    private var disconnectButton: some View {
+        Button {
+            YangAPI.haptic()
+            showKeyboard = false
+            keyboardFocused = false
+            isFullscreen = false
+            session.disconnectViewer()
+        } label: {
+            ZStack {
+                Circle().fill(Color.red.opacity(0.16))
+                Circle().stroke(Color.red, lineWidth: 2)
+                    .padding(3)
+                Image(systemName: "xmark")
+                    .font(.system(size: 12,
+                                  weight: .bold))
+                    .foregroundStyle(Color.red)
+            }
+            .frame(width: 38, height: 38)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("断开连接")
+    }
+
+    /// Fullscreen chrome: a slim right-edge handle; tap or
+    /// swipe it left and the icon rail slides in, swipe
+    /// it right (or wait) and it collects again.
+    private var fullscreenChrome: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .trailing) {
+                if showSideChrome {
+                    Group {
+                        if connectingIsAndroid {
+                            androidRail.frame(width: 48)
+                                .padding(.vertical, 12)
+                        } else {
+                            sidePanel
+                        }
+                    }
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity,
+                           alignment: .trailing)
+                    .padding(.trailing, 6)
+                    .transition(.move(edge: .trailing)
+                        .combined(with: .opacity))
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 24)
+                            .onEnded { value in
+                                if value.translation.width > 32 {
+                                    hideSideChrome()
+                                }
+                            })
+                } else {
+                    sideHandle
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity,
+                               alignment: .trailing)
+                        .transition(.opacity)
+                }
+            }
+            .frame(width: geo.size.width,
+                   height: geo.size.height)
+        }
+    }
+
+    /// Connecting to Android auto-wakes it: a fully
+    /// screen-off phone never answers the share request,
+    /// but the agent channel still takes the wake key.
+    /// Once per session, retried once if no frame lands.
+    private func wakeAndroidIfNeeded() {
+        guard connectingIsAndroid else { return }
+        let key = session.connected?.id
+            ?? session.connectingName ?? "android"
+        guard wakeSentFor != key else { return }
+        wakeSentFor = key
+        Task {
+            for attempt in 0..<2 {
+                do {
+                    _ = try await AgentControl.send(
+                        ["type": "key", "key": "wake"],
+                        wait: 8)
+                    YangAPI.diag("remote_android_wake_sent",
+                                 "attempt=\(attempt)")
+                    return
+                } catch {
+                    YangAPI.diag(
+                        "remote_android_wake_failed",
+                        YangAPI.friendly(error))
+                    if session.frame != nil { return }
+                    try? await Task.sleep(
+                        nanoseconds: 3_000_000_000)
+                    if session.frame != nil { return }
+                }
+            }
+        }
+    }
+
     private var topCapsule: some View {
         HStack(spacing: 0) {
             capsuleButton(
@@ -774,6 +970,14 @@ private struct RemoteViewer: View {
                     unlockAndroid()
                 }
             } else {
+                capsuleButton(
+                    symbol: "arrow.up.left.and.arrow.down.right",
+                    label: "全屏") {
+                    withAnimation(YangMotion.spring) {
+                        isFullscreen = true
+                    }
+                    showSideChrome = false
+                }
                 capsuleButton(label: "Windows 键",
                               disabled: device == nil) {
                     sendKey("Win")
@@ -891,6 +1095,9 @@ private struct RemoteViewer: View {
                 return
             }
             do {
+                // Wake first: unlock steps need a lit screen.
+                _ = try? await AgentControl.send(
+                    ["type": "key", "key": "wake"], wait: 8)
                 _ = try await AgentControl.send(
                     ["type": "unlock"], wait: 15)
                 toast.show("已解锁")
@@ -1082,58 +1289,71 @@ private struct RemoteViewer: View {
 
     // MARK: - Android right rail
 
+    /// Narrow icon-only rail (48pt, no text): keyboard /
+    /// unlock / zoom / fullscreen at the top, recents /
+    /// home / back gathered at the bottom (back lowest,
+    /// thumb-nearest). Disconnect lives in the top row
+    /// (red double circle), repeated here in fullscreen
+    /// where the top row is hidden.
     private var androidRail: some View {
         VStack(spacing: 8) {
-            VStack(spacing: 3) {
-                Circle()
-                    .fill(session.frame == nil
-                          ? Color.orange : Color.green)
-                    .frame(width: 8, height: 8)
-                Text(session.frame == nil ? "连接中" : "在线")
-                    .font(.caption2.weight(.semibold))
-                if !session.statsText.isEmpty {
-                    Text(session.statsText)
-                        .font(.system(size: 9))
-                        .foregroundStyle(remoteInk.opacity(0.55))
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
+            if isFullscreen {
+                disconnectButton
+                railButton("arrow.down.right.and.arrow.up.left",
+                           "退出全屏") {
+                    withAnimation(YangMotion.spring) {
+                        isFullscreen = false
+                    }
+                    hideSideChrome()
                 }
             }
-            .foregroundStyle(remoteInk)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(remoteGlass(RoundedRectangle(
-                cornerRadius: 16, style: .continuous)))
             if viewOnly {
                 railButton("wrench.and.screwdriver", "配对") {
                     showADBGuide = true
                 }
             } else {
-                railButton("chevron.left", "返回") {
-                    session.global("back")
-                }
-                railButton("house", "主页") {
-                    session.global("home")
-                }
-                railButton("square", "最近") {
-                    session.global("recents")
-                }
-                railButton("lock.open", "解锁") { unlockAndroid() }
                 railButton(showKeyboard
                            ? "keyboard.chevron.compact.down"
                            : "keyboard", "键盘") {
                     showKeyboard.toggle()
                     focusKeyboardSoon()
+                    scheduleSideChromeHide()
+                }
+                railButton("lock.open", "解锁") {
+                    unlockAndroid()
+                    scheduleSideChromeHide()
                 }
             }
             railButton(zoomScale > 1.01
                        ? "magnifyingglass.circle.fill"
-                       : "magnifyingglass", "放大") { toggleZoom() }
+                       : "magnifyingglass", "放大") {
+                toggleZoom()
+                scheduleSideChromeHide()
+            }
+            if !isFullscreen {
+                railButton(
+                    "arrow.up.left.and.arrow.down.right",
+                    "全屏") {
+                    withAnimation(YangMotion.spring) {
+                        isFullscreen = true
+                    }
+                    showSideChrome = false
+                }
+            }
             Spacer(minLength: 0)
-            railButton("xmark", "断开", tint: .red) {
-                showKeyboard = false
-                keyboardFocused = false
-                session.disconnectViewer()
+            if !viewOnly {
+                railButton("square", "最近") {
+                    session.global("recents")
+                    scheduleSideChromeHide()
+                }
+                railButton("house", "主页") {
+                    session.global("home")
+                    scheduleSideChromeHide()
+                }
+                railButton("chevron.left", "返回") {
+                    session.global("back")
+                    scheduleSideChromeHide()
+                }
             }
         }
         .padding(.vertical, 4)
@@ -1147,17 +1367,13 @@ private struct RemoteViewer: View {
             YangAPI.haptic()
             action()
         } label: {
-            VStack(spacing: 2) {
-                Image(systemName: symbol)
-                    .font(.system(size: 17, weight: .semibold))
-                Text(title).font(.caption2.weight(.medium))
-            }
-            .foregroundStyle(tint == nil ? remoteInk : Color.red)
-            .frame(maxWidth: .infinity, minHeight: 52)
-            .background(remoteGlass(RoundedRectangle(
-                cornerRadius: 16, style: .continuous)))
-            .contentShape(RoundedRectangle(
-                cornerRadius: 16, style: .continuous))
+            Image(systemName: symbol)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(tint == nil ? remoteInk
+                                             : Color.red)
+                .frame(width: 44, height: 44)
+                .background(remoteGlass(Circle()))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -1224,12 +1440,13 @@ private struct RemoteViewer: View {
     private var sidePanel: some View {
         VStack(spacing: 6) {
             VStack(alignment: .trailing, spacing: 1) {
-                Text(device?.name ?? session.connectingName
+                Text(device.map {
+                        DeviceName.pretty($0.name) }
+                     ?? session.connectingName
                      ?? "远程控制")
                     .font(.footnote.weight(.semibold))
                     .lineLimit(1)
-                Text((session.mode == .lan ? "局域网直连"
-                      : "服务器中转")
+                Text(channelText
                      + (session.statsText.isEmpty
                         ? "" : " · " + session.statsText))
                     .font(.caption2)
@@ -1353,10 +1570,14 @@ private struct RemoteViewer: View {
             let rect = fittedRect(in: geo.size)
             let display = displayRect(fitted: rect)
             ZStack {
-                Color.black
+                // No black bars: the page backdrop shows
+                // where the picture does not reach, and the
+                // picture anchors low (fittedRect).
+                Color.clear
                 if let frame = session.frame {
                     Image(uiImage: frame)
                         .resizable()
+                        .interpolation(.medium)
                         .frame(width: display.width,
                                height: display.height)
                         .position(x: display.midX, y: display.midY)
@@ -1438,8 +1659,11 @@ private struct RemoteViewer: View {
                         size.height / imageSize.height)
         let fitted = CGSize(width: imageSize.width * scale,
                             height: imageSize.height * scale)
-        return CGRect(x: 0,
-                      y: (size.height - fitted.height) / 2,
+        // Anchored low and as large as fits: leftover
+        // space collects at the top under the status row
+        // instead of splitting into top/bottom black bars.
+        return CGRect(x: (size.width - fitted.width) / 2,
+                      y: size.height - fitted.height,
                       width: fitted.width, height: fitted.height)
     }
 
@@ -1997,6 +2221,8 @@ private struct RemoteKeyboardField: UIViewRepresentable {
 private struct ShareLinkSheet: View {
     var device: RemoteSession.Device
     var toast: ToastCenter
+    var existing: [RemoteView.RemoteShare] = []
+    var onRevoke: (RemoteView.RemoteShare) -> Void = { _ in }
     var onCreated: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -2065,6 +2291,48 @@ private struct ShareLinkSheet: View {
                     .listRowBackground(Color.clear.glassCard(radius: YangLayout.radiusRow))
                     .listRowSeparator(.hidden)
                 }
+                if !existing.isEmpty {
+                    Section("已有链接") {
+                        ForEach(existing) { share in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading,
+                                       spacing: 2) {
+                                    Text(DeviceName.pretty(
+                                        share.deviceName))
+                                        .font(.subheadline
+                                            .weight(.semibold))
+                                    Text(share.url == nil
+                                         ? "旧链接，请重新生成"
+                                         : "至 \(RemoteView.dateText(share.expiresAt))")
+                                        .font(.caption)
+                                        .foregroundStyle(
+                                            YangTheme.secondary)
+                                }
+                                Spacer(minLength: 0)
+                                if let url = share.url,
+                                   let password =
+                                       share.password {
+                                    Button("复制") {
+                                        UIPasteboard.general
+                                            .string =
+                                            "查看链接：\(url)\n访问密码：\(password)"
+                                        toast.show(
+                                            "链接和密码已复制")
+                                    }
+                                    .foregroundStyle(
+                                        YangTheme.accent)
+                                }
+                                Button("撤销",
+                                       role: .destructive) {
+                                    onRevoke(share)
+                                }
+                            }
+                        }
+                    }
+                    .listRowBackground(Color.clear.glassCard(
+                        radius: YangLayout.radiusRow))
+                    .listRowSeparator(.hidden)
+                }
                 Section {
                     Button {
                         Task { await create() }
@@ -2084,7 +2352,7 @@ private struct ShareLinkSheet: View {
             .toolbarBackground(.hidden, for: .navigationBar)
             .foregroundStyle(YangTheme.text)
             .tint(YangTheme.accent)
-            .navigationTitle("分享 \(device.name)")
+            .navigationTitle("分享 \(DeviceName.pretty(device.name))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

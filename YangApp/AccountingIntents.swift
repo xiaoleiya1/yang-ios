@@ -282,6 +282,31 @@ return.result()
 }
 }
 
+struct WakeAndroidIntent: AppIntent {
+    static var title: LocalizedStringResource = "唤醒安卓备用机"
+    static var openAppWhenRun = false
+    func perform() async throws -> some IntentResult
+        & ProvidesDialog {
+        do {
+            _ = try await AgentControl.send(
+                ["type": "key", "key": "wake"], wait: 8)
+            return .result(dialog: "已发送唤醒指令")
+        } catch {
+            return .result(dialog:
+                "唤醒失败：\(YangAPI.friendly(error))")
+        }
+    }
+}
+
+struct OpenNotificationsIntent: AppIntent {
+    static var title: LocalizedStringResource = "打开通知记录"
+    static var openAppWhenRun = true
+    func perform() async throws -> some IntentResult {
+        openPage("notifications")
+        return .result()
+    }
+}
+
 // MARK: - Siri / 操作按钮推荐短语
 
 struct YangShortcuts: AppShortcutsProvider {
@@ -318,6 +343,11 @@ AppShortcut(intent: ServerStatusIntent(),
 phrases: ["用 \(.applicationName) 看服务器状态"],
 shortTitle: "服务器状态",
 systemImageName: "server.rack")
+AppShortcut(intent: WakeAndroidIntent(),
+phrases: ["用 \(.applicationName) 唤醒安卓",
+"\(.applicationName) 唤醒备用机"],
+shortTitle: "唤醒安卓",
+systemImageName: "sun.max")
 AppShortcut(intent: MonthSummaryIntent(),
 phrases: ["用 \(.applicationName) 看本月收支"],
 shortTitle: "本月收支",

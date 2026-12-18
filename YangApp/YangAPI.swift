@@ -355,8 +355,7 @@ enum YangAPI {
     }
 
     static func haptic() {
-        guard UserDefaults.standard.object(forKey: "yang-haptics")
-                as? Bool ?? true else { return }
+        // Always on (5.0: settings toggle removed).
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 }
@@ -667,6 +666,35 @@ enum DiagLog {
         }
     }
 
+    /// Device/app snapshot attached to every manual
+    /// upload: model, iOS, version, storage, pairing and
+    /// channel state — no tokens or message content.
+    static func snapshot() -> [String: Any] {
+        let info = Bundle.main.infoDictionary
+        let free = (try? FileManager.default
+            .attributesOfFileSystem(
+                forPath: NSHomeDirectory())[.systemFreeSize]
+            as? NSNumber)?.int64Value ?? 0
+        return [
+            "model": UIDevice.current.model,
+            "system": UIDevice.current.systemName + " "
+                + UIDevice.current.systemVersion,
+            "version": info?["CFBundleShortVersionString"]
+                as? String ?? "",
+            "build": info?["CFBundleVersion"] as? String ?? "",
+            "free_bytes": free,
+            "paired": UserDefaults.standard.string(
+                forKey: "yang-device-token") != nil,
+            "android_channel":
+                LANManager.shared.androidChannelText,
+            "badge": UIApplication.shared
+                .applicationIconBadgeNumber,
+            "battery": UIDevice.current.batteryLevel,
+            "low_power": ProcessInfo.processInfo
+                .isLowPowerModeEnabled,
+        ]
+    }
+
     /// Upload the whole local log; returns event count sent.
     @discardableResult
     static func upload() async throws -> Int {
@@ -681,6 +709,7 @@ enum DiagLog {
             "/api/diag/client", method: "POST",
             body: ["event": "manual_upload",
                    "detail": "events=\(events.count)",
+                   "snapshot": snapshot(),
                    "events": events])
         request.timeoutInterval = 30
         _ = try await YangAPI.data(request)
