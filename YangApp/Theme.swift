@@ -259,7 +259,7 @@ enum YangGlassCards {
 private struct YangGlassCardModifier: ViewModifier {
     // Liquid glass is always on (5.0: the settings toggle
     // was removed; a stored off value must not linger).
-    private var liquidGlass = true
+    private let liquidGlass = true
     var radius: CGFloat
     var interactive: Bool
     var tint: Color?
