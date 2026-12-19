@@ -70,8 +70,15 @@ final class KeyboardViewController: UIInputViewController {
                 return VoicePending.consume()
             },
             contextBefore: { [weak self] in
-                self?.textDocumentProxy
+                // 密码框不读上下文（不学习/不联想）。
+                guard self?.textDocumentProxy
+                    .isSecureTextEntry != true else { return "" }
+                return self?.textDocumentProxy
                     .documentContextBeforeInput ?? ""
+            },
+            isSecure: { [weak self] in
+                self?.textDocumentProxy.isSecureTextEntry
+                    == true
             })
 
         let host = UIHostingController(

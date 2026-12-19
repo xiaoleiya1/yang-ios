@@ -185,8 +185,13 @@ final class VoiceInput: NSObject, ObservableObject {
         if #available(iOS 16.0, *) {
             request.addsPunctuation = true
         }
-        // 不强制端上识别：zh-CN 端上模型未下载时会
-        // 直接失败，联网识别成功率优先。
+        // 联网开关关 / 纯离线开：强制端上识别，
+        // 模型未就绪会明确失败，不偷偷联网。
+        // 联网开时不强制（zh-CN 端上模型未下载
+        // 会直接失败，联网识别成功率优先）。
+        if !ImeEngine.onlineEnabled {
+            request.requiresOnDeviceRecognition = true
+        }
         self.request = request
         task = recognizer.recognitionTask(with: request) {
             [weak self] result, error in

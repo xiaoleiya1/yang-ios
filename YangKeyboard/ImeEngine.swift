@@ -41,6 +41,9 @@ struct ImeCandidate: Identifiable, Equatable {
         case english
         case correction // 本地纠错（近音/邻键/拼写）
         case association // 上下文联想
+        case custom     // 自定义短语（最高优先级）
+        case hotword    // 本地热词表（不抢私词）
+        case emoji      // 表情联想
     }
     var text: String
     /// 选这个候选消耗多少个组字字符（拼音字母或
@@ -199,48 +202,263 @@ final class ImeEngine {
         syllables[syllable]?.first
     }
 
-    // MARK: 用户学习（选词调频）
+    // MARK: 权重设置（与键盘设置页同一组 defaults）
+    // 优先级：固定置顶 > 自定义短语 > 高频个人词
+    // （含刚选临时上浮、长期不用衰减降权）> 上下文
+    // 匹配 > 通用常用 > 热词 > 普通匹配。热词只加
+    // 小分且个人词在场时不加，永不抢私词。
 
-    private static let userDictKey = "yang-kb-userdict-v1"
-    private lazy var userCounts: [String: Int] = {
+    static func setting(_ key: String,
+                        default fallback: Bool) -> Bool {
         let defaults = UserDefaults(
             suiteName: "group.com.yang.workbench") ?? .standard
-        return defaults.dictionary(forKey: Self.userDictKey)
+        return defaults.object(forKey: key) as? Bool ?? fallback
+    }
+    static var fuzzyEnabled: Bool {
+        setting("yang-kb-fuzzy", default: true)
+    }
+    static var offlineEnabled: Bool {
+        setting("yang-kb-offline", default: false)
+    }
+    static var onlineEnabled: Bool {
+        !offlineEnabled
+            && setting("yang-kb-online", default: false)
+    }
+    static var hotwordsEnabled: Bool {
+        !offlineEnabled
+            && setting("yang-kb-hotwords", default: false)
+    }
+    static var emojiAssocEnabled: Bool {
+        setting("yang-kb-emoji-assoc", default: true)
+    }
+    static var learningEnabled: Bool {
+        setting("yang-kb-learning", default: true)
+    }
+
+    private var defaults: UserDefaults {
+        UserDefaults(suiteName: "group.com.yang.workbench")
+            ?? .standard
+    }
+
+    // MARK: 个人词库（与基础离线词库分离存储）
+    // 基础词库编译在包内只读；个人学习/置顶/删词/
+    // 自定义短语/个人 bigram 各自独立 key 存 App
+    // Group，本机优先、敏感内容不上传（无任何网络
+    // 请求；热词为包内本地表，开关关后更不请求）。
+
+    private static let userDictKey = "yang-kb-userdict-v1"
+    private static let userTsKey = "yang-kb-userdict-ts-v1"
+    private static let pinnedKey = "yang-kb-pinned-v1"
+    private static let demotedKey = "yang-kb-demoted-v1"
+    private static let customKey = "yang-kb-custom-codes-v1"
+    private static let bigramKey = "yang-kb-bigram-v1"
+
+    private lazy var userCounts: [String: Int] = {
+        defaults.dictionary(forKey: Self.userDictKey)
+            as? [String: Int] ?? [:]
+    }()
+    private lazy var userLastUsed: [String: Double] = {
+        defaults.dictionary(forKey: Self.userTsKey)
+            as? [String: Double] ?? [:]
+    }()
+    private lazy var pinned: Set<String> = {
+        Set(defaults.stringArray(forKey: Self.pinnedKey) ?? [])
+    }()
+    private lazy var demoted: Set<String> = {
+        Set(defaults.stringArray(forKey: Self.demotedKey) ?? [])
+    }()
+    /// 自定义短语："code|text" 列表。
+    private lazy var customEntries: [String] = {
+        defaults.stringArray(forKey: Self.customKey) ?? []
+    }()
+    /// 个人 bigram："前文|下一词" → 次数。
+    private lazy var personalBigrams: [String: Int] = {
+        defaults.dictionary(forKey: Self.bigramKey)
             as? [String: Int] ?? [:]
     }()
 
-    /// 选词学习：同编码同词计数 +1，下次排序提前。
+    private func persistPersonal() {
+        defaults.set(userCounts, forKey: Self.userDictKey)
+        defaults.set(userLastUsed, forKey: Self.userTsKey)
+        defaults.set(Array(pinned), forKey: Self.pinnedKey)
+        defaults.set(Array(demoted), forKey: Self.demotedKey)
+        defaults.set(customEntries, forKey: Self.customKey)
+        defaults.set(personalBigrams, forKey: Self.bigramKey)
+    }
+
+    /// 选词学习：计数 +1 并记时间（刚选上浮与
+    /// 长期衰减都靠这个时间戳）。密码框由视图层
+    /// 拦截、根本不调用到这里。
     func learn(code: String, text: String) {
-        guard !code.isEmpty, !text.isEmpty else { return }
+        guard Self.learningEnabled,
+              !code.isEmpty, !text.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
         userCounts["\(code)|\(text)", default: 0] += 1
         userCounts["|\(text)", default: 0] += 1
+        userLastUsed["\(code)|\(text)"] = now
+        userLastUsed["|\(text)"] = now
+        demoted.remove("\(code)|\(text)")
+        demoted.remove("|\(text)")
         if userCounts.count > 800 {
-            // 只留计数最高的 600 条，防无限膨胀。
             let kept = userCounts.sorted { $0.value > $1.value }
                 .prefix(600)
             userCounts = Dictionary(
                 uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+            userLastUsed = userLastUsed.filter {
+                userCounts[$0.key] != nil
+            }
         }
-        let defaults = UserDefaults(
-            suiteName: "group.com.yang.workbench") ?? .standard
-        defaults.set(userCounts, forKey: Self.userDictKey)
+        persistPersonal()
     }
 
-    /// 清空学习词频（功能面板唯一入口）。
+    /// 个人上下文学习：前文 → 刚选的词，下次同
+    /// 前文后优先联想（读已输入文字预判）。
+    func learnContext(prev: String, text: String) {
+        guard Self.learningEnabled,
+              !prev.isEmpty, !text.isEmpty,
+              prev != text else { return }
+        let key = "\(String(prev.suffix(4)))|\(text)"
+        personalBigrams[key, default: 0] += 1
+        if personalBigrams.count > 400 {
+            let kept = personalBigrams
+                .sorted { $0.value > $1.value }.prefix(300)
+            personalBigrams = Dictionary(
+                uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }
+        persistPersonal()
+    }
+
+    /// 清空学习词频（置顶/自定义短语保留，单独管理）。
     func clearLearning() {
         userCounts = [:]
-        let defaults = UserDefaults(
-            suiteName: "group.com.yang.workbench") ?? .standard
-        defaults.removeObject(forKey: Self.userDictKey)
+        userLastUsed = [:]
+        personalBigrams = [:]
+        demoted = []
+        persistPersonal()
     }
 
+    // 长按候选菜单数据层：置顶 / 删除该词 / 自定义。
+    func isPinned(code: String, text: String) -> Bool {
+        pinned.contains("\(code)|\(text)")
+            || pinned.contains("|\(text)")
+    }
+    func setPinned(_ on: Bool, code: String, text: String) {
+        let key = "\(code)|\(text)"
+        if on {
+            pinned.insert(key)
+            demoted.remove(key)
+        } else {
+            pinned.remove(key)
+        }
+        persistPersonal()
+    }
+    /// 删除该词：清学习计数并沉底隐藏，再选一次恢复。
+    func demote(code: String, text: String) {
+        userCounts.removeValue(forKey: "\(code)|\(text)")
+        userCounts.removeValue(forKey: "|\(text)")
+        pinned.remove("\(code)|\(text)")
+        demoted.insert("\(code)|\(text)")
+        demoted.insert("|\(text)")
+        persistPersonal()
+    }
+    func isDemoted(code: String, text: String) -> Bool {
+        demoted.contains("\(code)|\(text)")
+            || demoted.contains("|\(text)")
+    }
+    func addCustomPhrase(code: String, text: String) {
+        guard !code.isEmpty, !text.isEmpty else { return }
+        let key = "\(code)|\(text)"
+        customEntries.removeAll { $0 == key }
+        customEntries.insert(key, at: 0)
+        customEntries = Array(customEntries.prefix(100))
+        demoted.remove(key)
+        persistPersonal()
+    }
+    func isCustom(code: String, text: String) -> Bool {
+        customEntries.contains("\(code)|\(text)")
+    }
+    var customPhraseEntries: [(code: String, text: String)] {
+        customEntries.compactMap { entry in
+            let parts = entry.split(separator: "|",
+                                    maxSplits: 1)
+            guard parts.count == 2 else { return nil }
+            return (String(parts[0]), String(parts[1]))
+        }
+    }
+
+    /// 个人权重：持续加权（计数）× 时间衰减
+    /// （半衰期 30 天、下限 15%，长期不点自动
+    /// 降权）+ 刚选临时上浮（10 分钟内最高 +110，
+    /// 线性退场）。旧数据无时间戳按两周前算。
     private func learnBonus(code: String, text: String)
         -> Double {
+        guard Self.learningEnabled else { return 0 }
         let exact = userCounts["\(code)|\(text)"] ?? 0
         let anyCode = userCounts["|\(text)"] ?? 0
-        return min(220, Double(exact) * 45)
-            + min(80, Double(anyCode) * 10)
+        guard exact > 0 || anyCode > 0 else { return 0 }
+        let now = Date().timeIntervalSince1970
+        let last = userLastUsed["\(code)|\(text)"]
+            ?? userLastUsed["|\(text)"] ?? (now - 14 * 86400)
+        let ageDays = max(0, (now - last) / 86400)
+        let decay = max(0.15, pow(0.5, ageDays / 30))
+        var bonus = (min(220, Double(exact) * 45)
+            + min(80, Double(anyCode) * 10)) * decay
+        let ageSec = now - last
+        if exact > 0, ageSec < 600 {
+            bonus += 110 * (1 - ageSec / 600)
+        }
+        return bonus
     }
+
+    /// 分层权重总加成（add() 统一走这里）。
+    /// contextNext = 上下文预判的下一词集合。
+    private func weightBonus(code: String, text: String,
+                             contextNext: Set<String> = [])
+        -> Double {
+        var bonus = 0.0
+        if isPinned(code: code, text: text) { bonus += 1400 }
+        if isCustom(code: code, text: text) { bonus += 1200 }
+        let personal = learnBonus(code: code, text: text)
+        bonus += personal
+        if contextNext.contains(text) {
+            bonus += 190
+        } else if contextNext.contains(where: {
+            text.hasPrefix($0) || $0.hasPrefix(text)
+        }) {
+            bonus += 90
+        }
+        // 热词：小分、个人词在场不加，永不抢私词。
+        if Self.hotwordsEnabled, personal == 0,
+           Self.hotWords[text] != nil {
+            bonus += 35
+        }
+        return bonus
+    }
+
+    /// 包内本地热词表（text → code）。在线热词
+    /// 拉取未接入：无可信免费数据源且键盘扩展
+    /// 联网需完全访问；开关只控制这张本地表，
+    /// 关后零请求、开也不请求，绝不假装在线。
+    static let hotWords: [String: String] = [
+        "人工智能": "rengongzhineng", "大模型": "damoxing",
+        "直播带货": "zhibodaihuo", "短视频": "duanshipin",
+        "新能源": "xinnengyuan", "电动车": "diandongche",
+        "折叠屏": "zhedieping", "卫星通信": "weixingtongxin",
+        "鸿蒙": "hongmeng", "国补": "guobu",
+        "以旧换新": "yijiuhuanxin", "免息分期": "mianxifenqi",
+        "快充": "kuaichong", "护眼屏": "huyanping",
+        "影像旗舰": "yingxiangqijian",
+    ]
+
+    /// 表情联想：编码精确命中才出，沉在词后。
+    static let emojiByCode: [String: String] = [
+        "nihao": "👋", "xiexie": "🙏", "kaixin": "😄",
+        "haochi": "😋", "shengri": "🎂", "ai": "❤️",
+        "zan": "👍", "gongxi": "🎉", "wanan": "🌙", "zaoshanghao": "☀️",
+        "jiayou": "💪", "hahaha": "😂", "ku": "😭",
+        "shengqi": "😡", "huo": "🔥", "hua": "🌹",
+        "kafei": "☕", "shouji": "📱", "ok": "👌",
+    ]
 
     // MARK: 通用 DP 最佳路径
 
@@ -361,13 +579,18 @@ final class ImeEngine {
 
     // MARK: 拼音候选
 
-    func pinyinCandidates(for rawInput: String) -> ImeResult {
+    func pinyinCandidates(for rawInput: String,
+                          context: String = "") -> ImeResult {
         let input = rawInput.lowercased()
             .filter { $0.isLetter }
         guard !input.isEmpty else { return ImeResult() }
         let chars = Array(input)
         let n = chars.count
         var pool: [ImeCandidate] = []
+        // 上下文预判：已输入文字 → 下一词集合，
+        // 命中候选加权（低于个人词、高于常用词）。
+        let contextNext = context.isEmpty ? Set<String>()
+            : Set(nextWordAssociations(context: context))
 
         func add(_ text: String, consumed: Int, code: String,
                  kind: ImeCandidate.Kind, score: Double) {
@@ -375,11 +598,49 @@ final class ImeEngine {
             pool.append(ImeCandidate(
                 text: text, consumed: consumed, code: code,
                 kind: kind,
-                score: score + learnBonus(code: code, text: text)
+                score: score + weightBonus(
+                        code: code, text: text,
+                        contextNext: contextNext)
                     + (Self.commonWords.contains(text)
                         ? (kind == .prediction ? 25
                            : kind == .initials ? 0 : 45)
                         : 0)))
+        }
+
+        // 0) 自定义短语：精确编码最高优先，未打完
+        //    前缀联想，分段（输入已越过短语编码）也出。
+        for entry in customPhraseEntries {
+            if entry.code == input {
+                add(entry.text, consumed: n, code: entry.code,
+                    kind: .custom, score: 800)
+            } else if entry.code.hasPrefix(input), n >= 2 {
+                add(entry.text, consumed: n, code: entry.code,
+                    kind: .custom, score: 660)
+            } else if input.hasPrefix(entry.code),
+                      entry.code.count >= 2 {
+                add(entry.text, consumed: entry.code.count,
+                    code: entry.code, kind: .custom,
+                    score: 700)
+            }
+        }
+        // 热词（本地表，开关控制）：精确/前缀小分出，
+        // 分数上限低于精确词与个人词，不抢私词。
+        if Self.hotwordsEnabled, n >= 2 {
+            for (text, code) in Self.hotWords {
+                if code == input {
+                    add(text, consumed: n, code: code,
+                        kind: .hotword, score: 600)
+                } else if code.hasPrefix(input) {
+                    add(text, consumed: n, code: code,
+                        kind: .hotword, score: 545)
+                }
+            }
+        }
+        // 表情联想：编码打完才出，沉在词候选之后。
+        if Self.emojiAssocEnabled,
+           let emoji = Self.emojiByCode[input] {
+            add(emoji, consumed: n, code: input,
+                kind: .emoji, score: 585)
         }
 
         // 1) 整句最佳路径（DP 切分）。
@@ -414,6 +675,16 @@ final class ImeEngine {
                     add(path.text + tail, consumed: n,
                         code: path.code, kind: .prediction,
                         score: 460 - Double(i) * 10)
+                }
+            }
+            // 整句预测补全：整句 + bigram 下一词
+            // （我想买→我想买手机类），沉在整句之后。
+            if path.quality == 2 {
+                for (i, next) in nextWordAssociations(
+                    context: path.text).prefix(3).enumerated() {
+                    add(path.text + next, consumed: n,
+                        code: path.code, kind: .prediction,
+                        score: 475 - Double(i) * 10)
                 }
             }
         }
@@ -538,9 +809,53 @@ final class ImeEngine {
             kind: .raw, score: -100)
 
         let base = finalize(pool)
+        // 模糊拼音（开关）：平翘舌/前后鼻音等近音
+        // 变体命中词库才出，分数低于精确匹配；
+        // 关开关后完全不生成。纠错里的近音替换
+        // 同样受此开关控制，邻键/漏多字母纠错常开。
+        var withFuzzy = base
+        if Self.fuzzyEnabled {
+            let existing = Set(base.map(\.text))
+            var fuzzy: [ImeCandidate] = []
+            for variant in fuzzyVariants(of: input)
+            where variant != input {
+                // 单音节模糊（fen→风、feng→分）：
+                // 变体音节常用字低分出。
+                if let chars = syllables[variant] {
+                    for (rank, ch) in chars.prefix(3)
+                        .enumerated()
+                    where !existing.contains(String(ch))
+                        && !isDemoted(code: variant,
+                                      text: String(ch)) {
+                        fuzzy.append(ImeCandidate(
+                            text: String(ch), consumed: n,
+                            code: variant, kind: .correction,
+                            score: 595 - Double(rank) * 8
+                                + weightBonus(
+                                    code: variant,
+                                    text: String(ch),
+                                    contextNext: contextNext)))
+                    }
+                }
+                for e in (wordDict[variant] ?? []).prefix(2)
+                where !existing.contains(e.text)
+                    && !isDemoted(code: variant, text: e.text) {
+                    fuzzy.append(ImeCandidate(
+                        text: e.text, consumed: n,
+                        code: variant, kind: .correction,
+                        score: 600 + Double(e.freq) * 0.3
+                            + weightBonus(code: variant,
+                                          text: e.text,
+                                          contextNext: contextNext)))
+                }
+            }
+            if !fuzzy.isEmpty {
+                withFuzzy = finalize(base + fuzzy)
+            }
+        }
         let corrections = correctionCandidates(
-            for: input, existing: Set(base.map(\.text)))
-        var merged = base
+            for: input, existing: Set(withFuzzy.map(\.text)))
+        var merged = withFuzzy
         if !corrections.isEmpty {
             // 纠正候选紧随首选，不喧宾夺主。
             merged.insert(contentsOf: corrections,
@@ -675,13 +990,16 @@ final class ImeEngine {
     // MARK: T9 候选（数字编码 DP 切分）
 
     func t9Candidates(for rawDigits: String,
-                      syllableFilter: String? = nil)
+                      syllableFilter: String? = nil,
+                      context: String = "")
         -> ImeResult {
         let digits = rawDigits.filter { ("2"..."9").contains($0) }
         guard !digits.isEmpty else { return ImeResult() }
         let chars = Array(digits)
         let n = chars.count
         var pool: [ImeCandidate] = []
+        let contextNext = context.isEmpty ? Set<String>()
+            : Set(nextWordAssociations(context: context))
 
         func add(_ text: String, consumed: Int, code: String,
                  kind: ImeCandidate.Kind, score: Double) {
@@ -689,11 +1007,40 @@ final class ImeEngine {
             pool.append(ImeCandidate(
                 text: text, consumed: consumed, code: code,
                 kind: kind,
-                score: score + learnBonus(code: code, text: text)
+                score: score + weightBonus(
+                        code: code, text: text,
+                        contextNext: contextNext)
                     + (Self.commonWords.contains(text)
                         ? (kind == .prediction ? 25
                            : kind == .initials ? 0 : 45)
                         : 0)))
+        }
+
+        // 自定义短语 / 热词 / 表情（数字编码匹配，
+        // 优先级与拼音一致：自定义最高、热词最低）。
+        for entry in customPhraseEntries {
+            let digitsCode = Self.t9Encode(entry.code)
+            if digitsCode == digits {
+                add(entry.text, consumed: n, code: entry.code,
+                    kind: .custom, score: 800)
+            } else if digitsCode.hasPrefix(digits), n >= 3 {
+                add(entry.text, consumed: n, code: entry.code,
+                    kind: .custom, score: 660)
+            }
+        }
+        if Self.hotwordsEnabled, n >= 3 {
+            for (text, code) in Self.hotWords
+            where Self.t9Encode(code) == digits {
+                add(text, consumed: n, code: code,
+                    kind: .hotword, score: 600)
+            }
+        }
+        if Self.emojiAssocEnabled {
+            for (code, emoji) in Self.emojiByCode
+            where Self.t9Encode(code) == digits {
+                add(emoji, consumed: n, code: code,
+                    kind: .emoji, score: 585)
+            }
         }
 
         // 1) 整句最佳路径：6442662→你好吗。
@@ -872,11 +1219,14 @@ final class ImeEngine {
 
     // MARK: 英文候选
 
-    func englishCandidates(for word: String) -> [ImeCandidate] {
+    func englishCandidates(for word: String,
+                           context: String = "") -> [ImeCandidate] {
         let key = word.lowercased()
         guard key.count >= 2 else { return [] }
         var out: [ImeCandidate] = []
         var seen = Set<String>()
+        let contextNext = context.isEmpty ? Set<String>()
+            : Set(nextWordAssociations(context: context))
         if key == "ok" {
             seen.insert("OK")
             out.append(ImeCandidate(
@@ -889,7 +1239,9 @@ final class ImeEngine {
             && seen.insert(w).inserted {
             out.append(ImeCandidate(
                 text: w, consumed: word.count, code: w,
-                kind: .english, score: 200 - Double(out.count)))
+                kind: .english, score: 200 - Double(out.count)
+                    + weightBonus(code: w, text: w,
+                                  contextNext: contextNext)))
             if out.count >= 6 { break }
         }
         // 拼写纠错：编辑距离 1（短词）/ 2（长词），
@@ -921,7 +1273,9 @@ final class ImeEngine {
                 text: key, consumed: word.count, code: key,
                 kind: .raw, score: -100))
         }
-        return out
+        // 个人/置顶权重可能改变顺序，OK 快捷仍靠前
+        // （300 分基础高于联想 200+权重上限内）。
+        return out.sorted { $0.score > $1.score }
     }
 
     static func editDistance(_ a: String, _ b: String,
@@ -999,8 +1353,9 @@ final class ImeEngine {
             if let old = variants[v], old <= cost { return }
             variants[v] = cost
         }
-        // 近音混淆替换（每处一改）。
-        for (a, b) in Self.confusions where a != b {
+        // 近音混淆替换（每处一改，模糊音开关控制）。
+        for (a, b) in Self.confusions
+        where a != b && Self.fuzzyEnabled {
             for (from, to) in [(a, b), (b, a)] {
                 var search = input.startIndex
                 while let range = input.range(
@@ -1087,6 +1442,27 @@ final class ImeEngine {
         }
     }
 
+    /// 模糊音变体：每处近音混淆改一处（平翘舌
+    /// zh/z、ch/c、sh/s，前后鼻音 an/ang、en/eng、
+    /// in/ing，n/l、f/h 等，见 confusions 表）。
+    private func fuzzyVariants(of input: String) -> [String] {
+        var out: [String] = []
+        var seen: Set<String> = [input]
+        for (a, b) in Self.confusions where a != b {
+            for (from, to) in [(a, b), (b, a)] {
+                var search = input.startIndex
+                while let range = input.range(
+                    of: from, range: search..<input.endIndex) {
+                    var v = input
+                    v.replaceSubrange(range, with: to)
+                    if seen.insert(v).inserted { out.append(v) }
+                    search = range.upperBound
+                }
+            }
+        }
+        return out
+    }
+
     // MARK: 上下文联想（bigram 常用搭配）
 
     /// 已上屏前文 → 下一词联想（最长后缀匹配）。
@@ -1096,6 +1472,31 @@ final class ImeEngine {
         func unique(_ list: [String]) -> [String] {
             var seen = Set<String>()
             return list.filter { seen.insert($0).inserted }
+        }
+        // 个人 bigram 优先于通用搭配（私词不被抢）。
+        var personal: [(String, Int)] = []
+        for len in stride(from: min(4, tail.count),
+                          through: 1, by: -1) {
+            let prefix = String(tail.suffix(len)) + "|"
+            for (key, count) in personalBigrams
+            where key.hasPrefix(prefix) {
+                personal.append(
+                    (String(key.dropFirst(prefix.count)), count))
+            }
+            if !personal.isEmpty { break }
+        }
+        let personalNext = unique(personal
+            .sorted { $0.1 > $1.1 }.map(\.0))
+        if !personalNext.isEmpty {
+            // 个人联想在前，通用搭配补位。
+            for len in stride(from: min(4, tail.count),
+                              through: 1, by: -1) {
+                let key = String(tail.suffix(len))
+                if let next = Self.bigrams[key] {
+                    return unique(personalNext + next)
+                }
+            }
+            return personalNext
         }
         for len in stride(from: min(4, tail.count),
                           through: 1, by: -1) {
@@ -1230,7 +1631,13 @@ final class ImeEngine {
                 best[cand.text] = cand
             }
         }
-        let sorted = best.values.sorted {
+        // 删除过的词隐藏（兜底原文与自定义短语除外，
+        // 永远留上屏出口）。
+        let visible = best.values.filter {
+            $0.kind == .raw || $0.kind == .custom
+                || !isDemoted(code: $0.code, text: $0.text)
+        }
+        let sorted = visible.sorted {
             if $0.score != $1.score { return $0.score > $1.score }
             if $0.consumed != $1.consumed {
                 return $0.consumed > $1.consumed
@@ -1528,7 +1935,8 @@ extension ImeEngine {
     // MARK: 五笔 / 双拼
 
     /// 五笔候选：常用字词编码前缀匹配，精确优先。
-    func wubiCandidates(for rawInput: String) -> ImeResult {
+    func wubiCandidates(for rawInput: String,
+                        context: String = "") -> ImeResult {
         let input = rawInput.lowercased()
             .filter { $0.isLetter }
         guard !input.isEmpty else { return ImeResult() }
@@ -1546,19 +1954,25 @@ extension ImeEngine {
                 text: text,
                 consumed: min(input.count, code.count),
                 code: code, kind: .word,
-                score: code == input ? 500 : 300))
+                score: (code == input ? 500 : 300)
+                    + weightBonus(code: code, text: text,
+                        contextNext: context.isEmpty
+                            ? [] : Set(nextWordAssociations(
+                                context: context)))))
         }
         if out.isEmpty {
             out.append(ImeCandidate(
                 text: input, consumed: input.count,
                 code: input, kind: .raw, score: 0))
         }
+        out.sort { $0.score > $1.score }
         return ImeResult(candidates: out, segmented: input)
     }
 
     /// 小鹤双拼：两键一音节转全拼后走拼音引擎，
     /// consumed 按比例折回双拼键数。
-    func shuangpinCandidates(for rawInput: String)
+    func shuangpinCandidates(for rawInput: String,
+                             context: String = "")
         -> ImeResult {
         let input = rawInput.lowercased()
             .filter { $0.isLetter }
@@ -1570,7 +1984,8 @@ extension ImeEngine {
                 code: input, kind: .raw, score: 0)],
                 segmented: input)
         }
-        var result = pinyinCandidates(for: pinyin)
+        var result = pinyinCandidates(for: pinyin,
+                                      context: context)
         result.candidates = result.candidates.map { cand in
             var c = cand
             c.consumed = cand.consumed >= pinyin.count

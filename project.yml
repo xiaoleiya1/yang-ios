@@ -49,8 +49,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench
-        MARKETING_VERSION: "7.3"
-        CURRENT_PROJECT_VERSION: "703"
+        MARKETING_VERSION: "7.4"
+        CURRENT_PROJECT_VERSION: "704"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
@@ -84,8 +84,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench.widget
-        MARKETING_VERSION: "7.3"
-        CURRENT_PROJECT_VERSION: "703"
+        MARKETING_VERSION: "7.4"
+        CURRENT_PROJECT_VERSION: "704"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
@@ -122,8 +122,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench.keyboard
-        MARKETING_VERSION: "7.3"
-        CURRENT_PROJECT_VERSION: "703"
+        MARKETING_VERSION: "7.4"
+        CURRENT_PROJECT_VERSION: "704"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic

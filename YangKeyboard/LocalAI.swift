@@ -422,3 +422,66 @@ enum VoiceCorrector {
         return result
     }
 }
+
+/// 本地文本工具（7.4）：润色/精简为本地规则
+/// （去口头禅、同音修正、标点、去重复），不是
+/// 大模型；翻译只有小词典单词对照，在线翻译
+/// 未接入，如实标注、不假装。联网开关开启也
+/// 不上传文本（当前无在线 AI 服务接入）。
+enum TextTools {
+    /// 润色：语音修正规则 + 句首大写（英文）。
+    static func polish(_ raw: String) -> String {
+        var s = VoiceCorrector.correct(raw)
+        if let first = s.first, first.isLetter,
+           first.isASCII {
+            s = first.uppercased() + s.dropFirst()
+        }
+        return s
+    }
+
+    /// 精简：去口头禅/冗余词、压缩重复标点，
+    /// 不改原意、不补标点。
+    static func condense(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        for filler in ["嗯", "呃", "额", "那个", "就是说",
+                       "然后然后", "其实的话", "我觉得吧"] {
+            s = s.replacingOccurrences(of: filler, with: "")
+        }
+        s = VoiceCorrector.correct(s, addPunctuation: false)
+        while s.contains("。。") {
+            s = s.replacingOccurrences(of: "。。", with: "。")
+        }
+        while s.contains("，，") {
+            s = s.replacingOccurrences(of: "，，", with: "，")
+        }
+        return s
+    }
+
+    /// 翻译：仅本地小词典（整词/短语对照）。
+    /// 命中返回对照，未命中返回 nil，界面如实
+    /// 显示「未接入在线翻译」。
+    static let miniDict: [String: String] = [
+        "你好": "Hello", "谢谢": "Thank you",
+        "多少钱": "How much is it?",
+        "有现货吗": "Is it in stock?",
+        "手机": "phone", "优惠": "discount",
+        "价格": "price", "库存": "stock",
+        "保修": "warranty", "分期": "installment",
+        "地址": "address", "电话": "phone number",
+        "微信": "WeChat", "再见": "Goodbye",
+        "早上好": "Good morning", "晚安": "Good night",
+        "hello": "你好", "thanks": "谢谢",
+        "price": "价格", "phone": "手机",
+        "discount": "优惠", "warranty": "保修",
+    ]
+
+    static func translate(_ raw: String) -> String? {
+        let key = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+            .trimmingCharacters(
+                in: CharacterSet(charactersIn: "。？！.?!"))
+        if let hit = miniDict[key] { return hit }
+        return miniDict[key.lowercased()]
+    }
+}

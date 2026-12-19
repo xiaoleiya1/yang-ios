@@ -58,7 +58,7 @@ enum KBLayout: String, CaseIterable {
 enum KBPanel: Equatable {
     case feature, emoji, clipboard, phrases
     case voice, settings, keyboardSelect, numbers
-    case candidates
+    case candidates, textTools
 }
 
 /// 键盘设置，存 App Group 与主 App 共享
@@ -85,6 +85,34 @@ final class KBSettings: ObservableObject {
     /// 中/英切换回来时恢复的中文键盘（九宫格/26键），
     /// 不再一律跳回九宫格。
     private(set) var lastChineseLayout: KBLayout
+    // 7.4 候选权重开关（与 ImeEngine 同 key）。
+    @Published var fuzzy: Bool {
+        didSet { defaults.set(fuzzy, forKey: "yang-kb-fuzzy") }
+    }
+    @Published var hotwords: Bool {
+        didSet { defaults.set(hotwords,
+                              forKey: "yang-kb-hotwords") }
+    }
+    @Published var offline: Bool {
+        didSet { defaults.set(offline,
+                              forKey: "yang-kb-offline") }
+    }
+    @Published var online: Bool {
+        didSet { defaults.set(online, forKey: "yang-kb-online") }
+    }
+    @Published var emojiAssoc: Bool {
+        didSet { defaults.set(emojiAssoc,
+                              forKey: "yang-kb-emoji-assoc") }
+    }
+    @Published var learning: Bool {
+        didSet { defaults.set(learning,
+                              forKey: "yang-kb-learning") }
+    }
+    /// 震动/视觉反馈强度 0关 1弱 2中 3强。
+    @Published var hapticLevel: Int {
+        didSet { defaults.set(hapticLevel,
+                              forKey: "yang-kb-haptic-level") }
+    }
 
     init() {
         defaults = UserDefaults(suiteName: Self.suite) ?? .standard
@@ -100,6 +128,18 @@ final class KBSettings: ObservableObject {
         lastChineseLayout = (savedZh != nil
             && savedZh != .english) ? savedZh!
             : (savedLayout != .english ? savedLayout : .t9)
+        fuzzy = defaults.object(forKey: "yang-kb-fuzzy")
+            as? Bool ?? true
+        hotwords = defaults.bool(forKey: "yang-kb-hotwords")
+        offline = defaults.bool(forKey: "yang-kb-offline")
+        online = defaults.bool(forKey: "yang-kb-online")
+        emojiAssoc = defaults.object(
+            forKey: "yang-kb-emoji-assoc") as? Bool ?? true
+        learning = defaults.object(forKey: "yang-kb-learning")
+            as? Bool ?? true
+        let hl = defaults.object(forKey: "yang-kb-haptic-level")
+            as? Int ?? 1
+        hapticLevel = min(max(hl, 0), 3)
     }
 
     static func sharedDefaults() -> UserDefaults {
@@ -122,6 +162,10 @@ struct KBActions {
     var moveCursor: (Int) -> Void
     var consumePendingVoice: () -> String?
     var contextBefore: () -> String
+    /// 密码框（isSecureTextEntry）：不学习、不联想、
+    /// 不记剪贴板。iOS 多数密码框只给系统键盘，
+    /// 这里再兜一层。
+    var isSecure: () -> Bool = { false }
 
     var hasFullAccess: Bool { fullAccess() }
     var needsSwitchKey: Bool { switchKey() }
@@ -193,6 +237,8 @@ struct KeyboardView: View {
     @State private var voiceFromSpace = false
     @State private var voiceInserted = ""
     @State private var voiceCancelled = false
+    /// 长按菜单改权重后 +1，强制候选重算。
+    @State private var candidateTick = 0
 
     private var composing: Bool {
         panel == nil && (!composition.isEmpty
@@ -201,24 +247,39 @@ struct KeyboardView: View {
 
     /// 引擎结果：候选（带 consumed）+ 切分显示 +
     /// T9 拼音筛选选项。组字串再长也有候选。
+    /// 上下文（已输入文字尾部）喂引擎做预判加权；
+    /// 密码框不读上下文。
+    private var imeContext: String {
+        guard !actions.isSecure() else { return "" }
+        let before = actions.contextBefore()
+        let base = before.isEmpty ? lastCommitted : before
+        return String(base.suffix(12))
+    }
+
     private var imeResult: ImeResult {
+        _ = candidateTick
+        let context = imeContext
         switch settings.layout {
         case .english:
             return ImeResult(candidates:
                 ImeEngine.shared.englishCandidates(
-                    for: englishWord))
+                    for: englishWord, context: context))
         case .qwerty:
             return ImeEngine.shared
-                .pinyinCandidates(for: composition)
+                .pinyinCandidates(for: composition,
+                                  context: context)
         case .wubi:
             return ImeEngine.shared
-                .wubiCandidates(for: composition)
+                .wubiCandidates(for: composition,
+                                context: context)
         case .shuangpin:
             return ImeEngine.shared
-                .shuangpinCandidates(for: composition)
+                .shuangpinCandidates(for: composition,
+                                     context: context)
         case .t9:
             return ImeEngine.shared.t9Candidates(
-                for: t9Digits, syllableFilter: t9Filter)
+                for: t9Digits, syllableFilter: t9Filter,
+                context: context)
         }
     }
 
@@ -341,6 +402,7 @@ struct KeyboardView: View {
         case .keyboardSelect: return "keyboardSelect"
         case .numbers: return "numbers"
         case .candidates: return "candidates"
+        case .textTools: return "textTools"
         }
     }
 
@@ -454,6 +516,7 @@ struct KeyboardView: View {
         ("face.smiling", "表情", "emoji"),
         ("doc.on.clipboard", "剪贴板", "clipboard"),
         ("text.bubble", "常用语", "phrases"),
+        ("wand.and.stars", "润色", "textTools"),
         ("keyboard", "键盘", "keyboardSelect"),
         ("slider.horizontal.3", "设置", "settings"),
         ("doc.text", "复制诊断", "diag"),
@@ -527,6 +590,7 @@ struct KeyboardView: View {
     }
 
     private var associations: [String] {
+        guard !actions.isSecure() else { return [] }
         let context = lastCommitted.isEmpty
             ? actions.contextBefore() : lastCommitted
         return ImeEngine.shared
@@ -543,6 +607,11 @@ struct KeyboardView: View {
                             haptic()
                             KBDiag.bump("associationTap")
                             actions.insert(word)
+                            if !lastCommitted.isEmpty {
+                                ImeEngine.shared.learnContext(
+                                    prev: lastCommitted,
+                                    text: word)
+                            }
                             lastCommitted = word
                             if associations.isEmpty {
                                 showAssociations = false
@@ -700,7 +769,11 @@ struct KeyboardView: View {
             } label: {
                 HStack(spacing: 4) {
                     Text(cand.text)
-                    if cand.kind == .correction {
+                    if cand.kind == .custom {
+                        Text("短")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(KBColor.accent)
+                    } else if cand.kind == .correction {
                         Text("改")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(KBColor.accent)
@@ -724,9 +797,54 @@ struct KeyboardView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(KBKeyButtonStyle())
+            .contextMenu { candidateMenu(cand) }
         }
         .transition(.scale(scale: 0.85)
             .combined(with: .opacity))
+    }
+
+    /// 长按候选菜单：固定置顶 / 删除该词 /
+    /// 加自定义短语 / 复制。改完候选立即重排。
+    @ViewBuilder
+    private func candidateMenu(_ cand: ImeCandidate)
+        -> some View {
+        let pinned = ImeEngine.shared.isPinned(
+            code: cand.code, text: cand.text)
+        Button {
+            ImeEngine.shared.setPinned(
+                !pinned, code: cand.code, text: cand.text)
+            candidateTick += 1
+            haptic()
+        } label: {
+            Label(pinned ? "取消置顶" : "固定置顶",
+                  systemImage: pinned ? "pin.slash" : "pin")
+        }
+        Button {
+            ImeEngine.shared.addCustomPhrase(
+                code: cand.code, text: cand.text)
+            addPhrase(cand.text)
+            candidateTick += 1
+            haptic()
+        } label: {
+            Label("加自定义短语", systemImage: "text.badge.plus")
+        }
+        Button {
+            if actions.hasFullAccess {
+                UIPasteboard.general.string = cand.text
+            }
+            haptic()
+        } label: {
+            Label(actions.hasFullAccess ? "复制" : "复制（需完全访问）",
+                  systemImage: "doc.on.doc")
+        }
+        Button(role: .destructive) {
+            ImeEngine.shared.demote(
+                code: cand.code, text: cand.text)
+            candidateTick += 1
+            haptic()
+        } label: {
+            Label("删除该词", systemImage: "trash")
+        }
     }
 
     /// 候选网格面板：全部候选平铺，选一段后剩余
@@ -765,6 +883,9 @@ struct KeyboardView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(KBKeyButtonStyle())
+                        .contextMenu {
+                            candidateMenu(item.element)
+                        }
                     }
                 }
                 .padding(.vertical, 2)
@@ -827,6 +948,7 @@ struct KeyboardView: View {
         if cand.kind == .correction {
             KBDiag.bump("correctionPicked")
         }
+        let secure = actions.isSecure()
         switch settings.layout {
         case .english:
             for _ in englishWord { actions.deleteBackward() }
@@ -834,25 +956,40 @@ struct KeyboardView: View {
             englishWord = ""
         case .qwerty, .wubi, .shuangpin:
             actions.insert(cand.text)
-            ImeEngine.shared.learn(code: cand.code,
-                                   text: cand.text)
+            if !secure {
+                ImeEngine.shared.learn(code: cand.code,
+                                       text: cand.text)
+            }
             composition = String(
                 composition.dropFirst(
                     min(cand.consumed, composition.count)))
         case .t9:
             actions.insert(cand.text)
-            ImeEngine.shared.learn(code: cand.code,
-                                   text: cand.text)
+            if !secure {
+                ImeEngine.shared.learn(code: cand.code,
+                                       text: cand.text)
+            }
             t9Digits = String(
                 t9Digits.dropFirst(
                     min(cand.consumed, t9Digits.count)))
             t9Filter = nil
         }
         if settings.layout != .english {
-            lastCommitted = cand.text
-            // 还有剩余组字时继续出候选，不切联想。
-            showAssociations = composition.isEmpty
-                && t9Digits.isEmpty
+            if secure {
+                // 密码框不记录、不联想。
+                lastCommitted = ""
+                showAssociations = false
+            } else {
+                if !lastCommitted.isEmpty,
+                   composition.isEmpty, t9Digits.isEmpty {
+                    ImeEngine.shared.learnContext(
+                        prev: lastCommitted, text: cand.text)
+                }
+                lastCommitted = cand.text
+                // 还有剩余组字时继续出候选，不切联想。
+                showAssociations = composition.isEmpty
+                    && t9Digits.isEmpty
+            }
         }
         // 候选网格里选完最后一段自动收回键盘。
         if panel == .candidates, !composing {
@@ -861,14 +998,44 @@ struct KeyboardView: View {
     }
 
     private func haptic() {
-        guard actions.hasFullAccess else { return }
+        guard actions.hasFullAccess,
+              settings.hapticLevel > 0 else { return }
         // 连删等高频调用节流，避免震动叠成一片。
         let now = Date()
         guard now.timeIntervalSince(lastHapticAt) > 0.045
         else { return }
         lastHapticAt = now
-        UIImpactFeedbackGenerator(style: .light)
+        let style: UIImpactFeedbackGenerator.FeedbackStyle =
+            settings.hapticLevel >= 3 ? .heavy
+            : settings.hapticLevel == 2 ? .medium : .light
+        UIImpactFeedbackGenerator(style: style)
             .impactOccurred()
+    }
+
+    /// 删除键下滑：删一词（到上一个标点/空格为止，
+    /// 最多 12 字）；组字中先清组字。
+    private func deleteLastWord() {
+        haptic()
+        if !composition.isEmpty || !t9Digits.isEmpty
+            || !englishWord.isEmpty {
+            clearComposition()
+            return
+        }
+        let before = actions.contextBefore()
+        guard !before.isEmpty else { return }
+        var count = 0
+        for ch in before.reversed() {
+            if count >= 12 { break }
+            if count > 0,
+               "，。？！、；：,.?!;: \n".contains(ch) {
+                break
+            }
+            count += 1
+        }
+        for _ in 0..<max(count, 1) {
+            actions.deleteBackward()
+        }
+        lastCommitted = ""
     }
 
     private func clearComposition() {
@@ -930,6 +1097,7 @@ struct KeyboardView: View {
         case .phrases: phrasesPanel
         case .voice: voicePanel
         case .settings: settingsPanel
+        case .textTools: textToolsPanel
         }
         }
     }
@@ -1076,6 +1244,7 @@ struct KeyboardView: View {
             loadClipboard()
         case "keyboardSelect": openPanel(.keyboardSelect)
         case "phrases": openPanel(.phrases)
+        case "textTools": openPanel(.textTools)
         case "settings": openPanel(.settings)
         case "diag":
             if actions.hasFullAccess {
@@ -1222,6 +1391,9 @@ struct KeyboardView: View {
                                   onSwipeUp: {
                                       haptic()
                                       clearComposition()
+                                  },
+                                  onSwipeDown: {
+                                      deleteLastWord()
                                   })
                     .frame(maxHeight: .infinity)
                     grayKey(text: "重输") {
@@ -1297,6 +1469,9 @@ struct KeyboardView: View {
                               onSwipeUp: {
                                   haptic()
                                   clearComposition()
+                              },
+                              onSwipeDown: {
+                                  deleteLastWord()
                               })
                 .frame(width: 46)
             }
@@ -1881,7 +2056,8 @@ spaceKey
 DeleteKeyView(fill: KBColor.keyGray,
 textColor: KBColor.text,
 onDelete: { actions.deleteBackward() },
-onSwipeUp: { clearComposition() })
+onSwipeUp: { clearComposition() },
+onSwipeDown: { deleteLastWord() })
 .frame(width: 46)
 grayKey(text: actions.returnLabel) {
 actions.insert("\n")
@@ -2111,7 +2287,7 @@ guard actions.hasFullAccess else { return}
 let defaults = KBSettings.sharedDefaults()
 var history = defaults.stringArray(
 forKey: "yang-kb-clip-history") ?? []
-if clipRecord,
+if clipRecord, !actions.isSecure(),
 let current = UIPasteboard.general.string?
 .trimmingCharacters(in:.whitespacesAndNewlines),
 !current.isEmpty, current.count <= 500 {
@@ -2283,44 +2459,155 @@ customPhrases, forKey: "yang-kb-phrases")
     // 单手/悬浮/定制已砍，不堆设置。
 
     private var settingsPanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            panelHeader("键盘设置")
-            VStack(alignment: .leading, spacing: 6) {
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 12) {
+                panelHeader("键盘设置")
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("键盘高度")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(KBColor.text)
+                        Spacer()
+                        Text("\(Int(settings.height))")
+                            .font(.footnote)
+                            .foregroundStyle(KBColor.secondary)
+                    }
+                    Slider(value: Binding(
+                        get: { settings.height },
+                        set: { value in
+                            settings.height = value
+                            actions.setHeight(value)
+                        }), in: 258...386, step: 4)
+                        .tint(KBColor.accent)
+                }
+                // 候选权重开关：纯离线一键关联网与热词；
+                // 联网/热词各自独立开关。热词为本地表，
+                // 不发请求；联网当前只影响语音识别路线。
+                settingToggle("纯离线", isOn: $settings.offline)
+                settingToggle("联网能力", isOn: $settings.online)
+                    .disabled(settings.offline)
+                    .opacity(settings.offline ? 0.45 : 1)
+                settingToggle("热词", isOn: $settings.hotwords)
+                    .disabled(settings.offline)
+                    .opacity(settings.offline ? 0.45 : 1)
+                settingToggle("模糊拼音", isOn: $settings.fuzzy)
+                settingToggle("个人学习", isOn: $settings.learning)
+                settingToggle("表情联想",
+                              isOn: $settings.emojiAssoc)
                 HStack {
-                    Text("键盘高度")
-                        .font(.subheadline.weight(.semibold))
+                    Text("按键反馈")
+                        .font(.subheadline)
                         .foregroundStyle(KBColor.text)
                     Spacer()
-                    Text("\(Int(settings.height))")
+                    Picker("按键反馈",
+                           selection: $settings.hapticLevel) {
+                        Text("关").tag(0)
+                        Text("弱").tag(1)
+                        Text("中").tag(2)
+                        Text("强").tag(3)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 168)
+                }
+                HStack(spacing: 6) {
+                    Image(systemName: actions.hasFullAccess
+                          ? "checkmark.circle.fill" : "lock.fill")
+                        .foregroundStyle(actions.hasFullAccess
+                            ? KBColor.accent : KBColor.secondary)
+                    Text(actions.hasFullAccess
+                         ? "完全访问已开启"
+                         : "完全访问未开启（语音/剪贴板需要）")
                         .font(.footnote)
                         .foregroundStyle(KBColor.secondary)
                 }
-                Slider(value: Binding(
-                    get: { settings.height },
-                    set: { value in
-                        settings.height = value
-                        actions.setHeight(value)
-                    }), in: 258...386, step: 4)
-                    .tint(KBColor.accent)
-            }
-            HStack(spacing: 6) {
-                Image(systemName: actions.hasFullAccess
-                      ? "checkmark.circle.fill" : "lock.fill")
-                    .foregroundStyle(actions.hasFullAccess
-                        ? KBColor.accent : KBColor.secondary)
-                Text(actions.hasFullAccess
-                     ? "完全访问已开启"
-                     : "完全访问未开启（语音/剪贴板需要）")
-                    .font(.footnote)
+                Text("YANG 键盘 7.4")
+                    .font(.caption2)
                     .foregroundStyle(KBColor.secondary)
             }
-            Text("YANG 键盘 7.3")
-                .font(.caption2)
-                .foregroundStyle(KBColor.secondary)
-            Spacer(minLength: 0)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
+    }
+
+    private func settingToggle(_ title: String,
+                               isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            Text(title)
+                .font(.subheadline)
+                .foregroundStyle(KBColor.text)
+        }
+        .tint(KBColor.accent)
+        .onChange(of: isOn.wrappedValue) { _ in
+            candidateTick += 1
+        }
+    }
+
+    // MARK: - 文本工具（本地规则润色/精简，
+    // 翻译仅小词典、未接入在线翻译，如实标注）
+
+    private var textToolsPanel: some View {
+        let source = String(actions.contextBefore()
+            .suffix(120))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(spacing: 6) {
+            panelHeader("润色")
+            if source.isEmpty {
+                panelNotice(
+                    icon: "wand.and.stars",
+                    title: "先输入一段文字",
+                    body: "润色/精简在本地完成，不上传")
+            } else {
+                ScrollView(showsIndicators: false) {
+                    LazyVStack(alignment: .leading,
+                               spacing: 8) {
+                        toolRow("润色 · 本地规则",
+                                TextTools.polish(source))
+                        toolRow("精简 · 本地规则",
+                                TextTools.condense(source))
+                        if let translated =
+                            TextTools.translate(source) {
+                            toolRow("翻译 · 本地词典",
+                                    translated)
+                        } else {
+                            toolRow("翻译 · 未接入在线翻译",
+                                    nil)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    private func toolRow(_ title: String,
+                         _ result: String?) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(KBColor.secondary)
+            if let result, !result.isEmpty {
+                Button {
+                    haptic()
+                    actions.insert(result)
+                } label: {
+                    Text(result)
+                        .font(.subheadline)
+                        .foregroundStyle(KBColor.text)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(
+                            KBColor.keyWhite,
+                            in: RoundedRectangle(
+                                cornerRadius: 14,
+                                style: .continuous))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
     }
 
     private func panelNotice(icon: String, title: String,
@@ -2561,11 +2848,14 @@ struct DeleteKeyView: View {
     var onDelete: () -> Void
     /// 上滑清除组字（不删输入框已有文字）。
     var onSwipeUp: (() -> Void)? = nil
+    /// 下滑删一词。
+    var onSwipeDown: (() -> Void)? = nil
 
     @State private var timer: Timer?
     @State private var pressing = false
     @State private var repeatCount = 0
     @State private var swipedUp = false
+    @State private var swipedDown = false
 
     var body: some View {
         Image(systemName: "delete.left")
@@ -2590,6 +2880,14 @@ struct DeleteKeyView: View {
                         onSwipeUp()
                         return
                     }
+                    if value.translation.height > 26,
+                       !swipedDown, let onSwipeDown {
+                        swipedDown = true
+                        timer?.invalidate()
+                        timer = nil
+                        onSwipeDown()
+                        return
+                    }
                     guard !pressing else { return }
                     pressing = true
                     repeatCount = 0
@@ -2599,10 +2897,11 @@ struct DeleteKeyView: View {
                 .onEnded { _ in
                     pressing = false
                     swipedUp = false
+                    swipedDown = false
                     timer?.invalidate()
                     timer = nil
                 })
-            .accessibilityLabel("删除，上滑清除组字")
+            .accessibilityLabel("删除，上滑清除组字，下滑删一词")
             .accessibilityAddTraits(.isButton)
     }
 

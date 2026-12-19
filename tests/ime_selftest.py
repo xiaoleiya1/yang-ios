@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""YANG 输入法 7.1 引擎自测：解析 Swift 词库/修正表，
+"""YANG 输入法 7.4 引擎自测：解析 Swift 词库/修正表，
 复刻 ImeEngine 候选评分与 VoiceCorrector 逻辑验证。
 无 Swift 编译器环境下用；与 Swift 同步维护评分常量。"""
 import pathlib, re, sys
@@ -43,12 +43,83 @@ initial_chars = dict(re.findall(r'"([a-z])":\s*"(.)"', eng.split("initialChars")
 tail_chars = dict(re.findall(r'"([a-z])":\s*"(.)"', eng.split("tailChars")[1].split("]")[0]))
 assoc_sec = eng.split("static let associations")[1].split("commonChars")[0]
 associations = {k: re.findall(r'"([^"]+)"',v) for k,v in re.findall(r'"([^"]+)":\s*\[([^\]]+)\]', assoc_sec)}
-user_counts={}
+bigram_sec = eng.split("static let bigrams")[1].split("commonWords")[0]
+bigrams = {k: re.findall(r'"([^"]+)"',v) for k,v in re.findall(r'"([^"]+)":\s*\[([^\]]+)\]', bigram_sec)}
+hot_words = dict(re.findall(r'"([^"]+)":\s*"([a-z]+)"', eng.split("static let hotWords")[1].split("= [",1)[1].split("]")[0]))
+emoji_by_code = dict(re.findall(r'"([a-z]+)":\s*"([^"]+)"', eng.split("static let emojiByCode")[1].split("= [",1)[1].split("]")[0]))
+# 7.4 权重状态（复刻 Swift 分层权重）
+import time as _time
+NOW = [_time.time()]
+user_counts={}; user_ts={}; pinned=set(); demoted=set()
+custom_entries=[]; personal_bigrams={}
+SETTINGS={"fuzzy":True,"hotwords":False,"offline":False,"online":False,"emoji":True,"learning":True}
+def reset_personal():
+    user_counts.clear(); user_ts.clear(); pinned.clear(); demoted.clear()
+    custom_entries.clear(); personal_bigrams.clear()
+    SETTINGS.update({"fuzzy":True,"hotwords":False,"offline":False,"online":False,"emoji":True,"learning":True})
 def learn(code,text):
+    if not SETTINGS["learning"]: return
     user_counts[f"{code}|{text}"]=user_counts.get(f"{code}|{text}",0)+1
     user_counts[f"|{text}"]=user_counts.get(f"|{text}",0)+1
+    user_ts[f"{code}|{text}"]=NOW[0]; user_ts[f"|{text}"]=NOW[0]
+    demoted.discard(f"{code}|{text}"); demoted.discard(f"|{text}")
+def learn_context(prev,text):
+    if not SETTINGS["learning"] or not prev or prev==text: return
+    k=f"{prev[-4:]}|{text}"; personal_bigrams[k]=personal_bigrams.get(k,0)+1
 def learn_bonus(code,text):
-    return min(220,user_counts.get(f"{code}|{text}",0)*45)+min(80,user_counts.get(f"|{text}",0)*10)
+    if not SETTINGS["learning"]: return 0
+    exact=user_counts.get(f"{code}|{text}",0); anyc=user_counts.get(f"|{text}",0)
+    if not exact and not anyc: return 0
+    last=user_ts.get(f"{code}|{text}", user_ts.get(f"|{text}", NOW[0]-14*86400))
+    age_days=max(0,(NOW[0]-last)/86400)
+    decay=max(0.15, 0.5**(age_days/30))
+    bonus=(min(220,exact*45)+min(80,anyc*10))*decay
+    if exact and NOW[0]-last<600: bonus+=110*(1-(NOW[0]-last)/600)
+    return bonus
+def is_pinned(code,text): return f"{code}|{text}" in pinned or f"|{text}" in pinned
+def is_demoted(code,text): return f"{code}|{text}" in demoted or f"|{text}" in demoted
+def set_pinned(on,code,text):
+    (pinned.add if on else pinned.discard)(f"{code}|{text}")
+    if on: demoted.discard(f"{code}|{text}")
+def demote(code,text):
+    user_counts.pop(f"{code}|{text}",None); user_counts.pop(f"|{text}",None)
+    pinned.discard(f"{code}|{text}"); demoted.add(f"{code}|{text}"); demoted.add(f"|{text}")
+def add_custom(code,text):
+    e=f"{code}|{text}"
+    if e in custom_entries: custom_entries.remove(e)
+    custom_entries.insert(0,e); demoted.discard(e)
+def hot_enabled(): return SETTINGS["hotwords"] and not SETTINGS["offline"]
+def weight_bonus(code,text,context_next=()):
+    bonus=0.0
+    if is_pinned(code,text): bonus+=1400
+    if f"{code}|{text}" in custom_entries: bonus+=1200
+    personal=learn_bonus(code,text); bonus+=personal
+    if text in context_next: bonus+=190
+    elif any(text.startswith(x) or x.startswith(text) for x in context_next): bonus+=90
+    if hot_enabled() and personal==0 and text in hot_words: bonus+=35
+    return bonus
+def next_word_associations(context):
+    tail=context[-8:]
+    if not tail: return []
+    def uniq(lst):
+        seen=set(); return [x for x in lst if not (x in seen or seen.add(x))]
+    personal=[]
+    for ln in range(min(4,len(tail)),0,-1):
+        prefix=tail[-ln:]+"|"
+        personal=[(k[len(prefix):],c) for k,c in personal_bigrams.items() if k.startswith(prefix)]
+        if personal: break
+    personal_next=uniq([t for t,_ in sorted(personal,key=lambda x:-x[1])])
+    if personal_next:
+        for ln in range(min(4,len(tail)),0,-1):
+            if tail[-ln:] in bigrams: return uniq(personal_next+bigrams[tail[-ln:]])
+        return personal_next
+    for ln in range(min(4,len(tail)),0,-1):
+        key=tail[-ln:]
+        if key in bigrams: return uniq(bigrams[key])
+        if ln==1 and key in associations: return uniq(associations[key])
+    for word,tails in associations.items():
+        if tail.endswith(word): return uniq(tails)
+    return []
 
 def segment_syllables(code):
     n=len(code); dp=[None]*(n+1); dp[0]=[]
@@ -120,7 +191,8 @@ def finalize(pool):
         ex=best.get(cand[0])
         if ex is None or cand[4]>ex[4] or (cand[4]==ex[4] and cand[1]>ex[1]):
             best[cand[0]]=cand
-    return sorted(best.values(),key=lambda c:(-c[4],-c[1],c[0]))[:40]
+    visible=[c for c in best.values() if c[3] in ("raw","custom") or not is_demoted(c[2],c[0])]
+    return sorted(visible,key=lambda c:(-c[4],-c[1],c[0]))[:40]
 
 CONFUSIONS=[("zh","z"),("ch","c"),("sh","s"),("n","l"),("r","l"),("f","h"),
 ("an","ang"),("en","eng"),("in","ing"),("ian","iang"),("uan","uang"),
@@ -136,6 +208,7 @@ def corrections(inp,existing):
         if v in variants and variants[v]<=cost: return
         variants[v]=cost
     for a,b in CONFUSIONS:
+        if not SETTINGS["fuzzy"]: break
         for frm,to in [(a,b),(b,a)]:
             start=0
             while True:
@@ -169,13 +242,25 @@ def corrections(inp,existing):
     found.sort(key=lambda x:(x[2],-(x[3]+(45 if x[0] in common_words else 0))))
     return [(t,len(inp),code,"correction",900-cost*10+learn_bonus(code,t)) for t,code,cost,f in found[:3]]
 
-def pinyin_candidates(inp):
+def pinyin_candidates(inp,context=''):
     inp=''.join(c for c in inp.lower() if c.isalpha())
     if not inp: return []
     chars=list(inp); n=len(chars); pool=[]
+    context_next=set(next_word_associations(context)) if context else set()
     def add(text,consumed,code,kind,score):
         if text and consumed>0:
-            pool.append((text,consumed,code,kind,score+learn_bonus(code,text)+((25 if kind=="prediction" else 0 if kind=="initials" else 45) if text in common_words else 0)))
+            pool.append((text,consumed,code,kind,score+weight_bonus(code,text,context_next)+((25 if kind=="prediction" else 0 if kind=="initials" else 45) if text in common_words else 0)))
+    for entry in custom_entries:
+        code,text=entry.split("|",1)
+        if code==inp: add(text,n,code,"custom",800)
+        elif code.startswith(inp) and n>=2: add(text,n,code,"custom",660)
+        elif inp.startswith(code) and len(code)>=2: add(text,len(code),code,"custom",700)
+    if hot_enabled() and n>=2:
+        for text,code in hot_words.items():
+            if code==inp: add(text,n,code,"hotword",600)
+            elif code.startswith(inp): add(text,n,code,"hotword",545)
+    if SETTINGS["emoji"] and inp in emoji_by_code:
+        add(emoji_by_code[inp],n,inp,"emoji",585)
     path=best_path(n,lambda i:[e for e in pinyin_edges(chars,i) if e[4]==2]) or best_path(n,lambda i:pinyin_edges(chars,i))
     if path:
         solid=path[6]>0 or path[7]==0; bonus=((1000 if solid else 300) if path[4]==2 else 420 if path[4]==1 else 200) if path[5]>1 and n>=4 else 0
@@ -183,6 +268,9 @@ def pinyin_candidates(inp):
         if path[4]==2 and path[0] in associations:
             for i,tail in enumerate(associations[path[0]]):
                 add(path[0]+tail,n,path[1],"prediction",460-i*10)
+        if path[4]==2:
+            for i,nxt in enumerate(next_word_associations(path[0])[:3]):
+                add(path[0]+nxt,n,path[1],"prediction",475-i*10)
     for j in range(n,0,-1):
         sub=inp[:j]
         for t,f in word_dict.get(sub,[])[:4]:
@@ -219,6 +307,26 @@ def pinyin_candidates(inp):
     if inp=="ok": add("OK",2,"ok","english",695)
     add(inp,n,inp,"raw",-100)
     base=finalize(pool)
+    if SETTINGS["fuzzy"]:
+        existing={c[0] for c in base}; fuzzy=[]
+        variants=set()
+        for a,b in CONFUSIONS:
+            for frm,to in [(a,b),(b,a)]:
+                start=0
+                while True:
+                    idx=inp.find(frm,start)
+                    if idx<0: break
+                    variants.add(inp[:idx]+to+inp[idx+len(frm):]); start=idx+len(frm)
+        for variant in variants:
+            if variant==inp: continue
+            if variant in syllables:
+                for rank,ch in enumerate(syllables[variant][:3]):
+                    if ch not in existing and not is_demoted(variant,ch):
+                        fuzzy.append((ch,n,variant,"correction",595-rank*8+weight_bonus(variant,ch,context_next)))
+            for t,f in word_dict.get(variant,[])[:2]:
+                if t not in existing and not is_demoted(variant,t):
+                    fuzzy.append((t,n,variant,"correction",600+f*0.3+weight_bonus(variant,t,context_next)))
+        if fuzzy: base=finalize(base+fuzzy)
     corr=corrections(inp,{c[0] for c in base})
     merged=base.copy()
     if corr: merged[1:1]=corr
@@ -443,7 +551,88 @@ def run_tests():
     for _ in range(3): learn("xie","鞋")
     after=texts(pinyin_candidates("xie"))
     check("学习调频鞋提前", after.index("鞋")<before.index("鞋"), f"{before[:5]}->{after[:5]}")
-    user_counts.clear()
+    reset_personal()
+    # ---- 7.4 候选权重 ----
+    # 自定义短语 > 通用常用；置顶 > 自定义
+    add_custom("nihao","您好呀")
+    check("自定义短语第一", texts(pinyin_candidates("nihao"))[0]=="您好呀", texts(pinyin_candidates("nihao"))[:3])
+    set_pinned(True,"nihao","你好")
+    check("置顶压自定义", texts(pinyin_candidates("nihao"))[0]=="你好")
+    reset_personal()
+    # 长按菜单数据层：删词隐藏、再学恢复、取消置顶
+    demote("xie","谢")
+    check("删除该词隐藏且有兜底", "谢" not in texts(pinyin_candidates("xie")) and "xie" in texts(pinyin_candidates("xie")))
+    learn("xie","谢")
+    check("删词后再选恢复", "谢" in texts(pinyin_candidates("xie")))
+    set_pinned(True,"xie","鞋")
+    check("置顶鞋第一", texts(pinyin_candidates("xie"))[0]=="鞋")
+    set_pinned(False,"xie","鞋")
+    check("取消置顶回落", texts(pinyin_candidates("xie"))[0]!="鞋" or learn_bonus("xie","鞋")>200)
+    reset_personal()
+    # 刚选临时上浮 + 长期衰减降权
+    learn("xie","鞋")
+    fresh=learn_bonus("xie","鞋")
+    NOW[0]+=20*60
+    check("刚选上浮退场", learn_bonus("xie","鞋")<fresh-80, f"{fresh}->{learn_bonus('xie','鞋')}")
+    NOW[0]+=90*86400
+    check("长期不用衰减降权", learn_bonus("xie","鞋")<fresh*0.25, f"{fresh}->{learn_bonus('xie','鞋')}")
+    NOW[0]-=90*86400+20*60
+    reset_personal()
+    # 持续加权：多次选后压过默认首选
+    for _ in range(6): learn("mai","卖")
+    check("高频个人词压默认", texts(pinyin_candidates("mai"))[0]=="卖", texts(pinyin_candidates("mai"))[:3])
+    # 个人词 > 上下文（我想→买联想不抢高频卖）
+    check("个人词优先于上下文", texts(pinyin_candidates("mai",context="我想"))[0]=="卖")
+    reset_personal()
+    # 上下文预判加权：我想 + mai → 买提前
+    plain=texts(pinyin_candidates("mai")); ctx=texts(pinyin_candidates("mai",context="我想"))
+    check("上下文联想买第一", ctx[0]=="买", f"{plain[:3]}->{ctx[:3]}")
+    # 个人 bigram 优先于通用搭配
+    learn_context("荣耀","手表")
+    check("个人bigram优先", next_word_associations("荣耀")[0]=="手表", next_word_associations("荣耀"))
+    reset_personal()
+    check("通用bigram荣耀手机", next_word_associations("荣耀")[0]=="手机")
+    # 整句预测补全：请问→请问多少钱在候选内
+    check("整句补全请问多少钱", "请问多少钱" in texts(pinyin_candidates("qingwen")), texts(pinyin_candidates("qingwen"))[:6])
+    # 模糊拼音开关：fen 模糊出风，关后不出
+    check("模糊音fen出风", "风" in texts(pinyin_candidates("fen")), texts(pinyin_candidates("fen"))[:8])
+    SETTINGS["fuzzy"]=False
+    check("模糊关fen不出风", "风" not in texts(pinyin_candidates("fen")), texts(pinyin_candidates("fen"))[:8])
+    # 纠错容错：邻键/多打不返回空
+    check("纠错nihai你好靠前", "你好" in texts(pinyin_candidates("nihai"))[:3], texts(pinyin_candidates("nihai"))[:4])
+    check("纠错永不空", len(pinyin_candidates("asdfgh"))>0)
+    reset_personal()
+    # 热词开关 + 不抢私词 + 纯离线关热词
+    check("热词关大模型不在", "大模型" not in texts(pinyin_candidates("damoxing")))
+    SETTINGS["hotwords"]=True
+    check("热词开大模型在", "大模型" in texts(pinyin_candidates("damoxing")))
+    add_custom("damoxing","我的模型")
+    hot=texts(pinyin_candidates("damoxing"))
+    check("热词不抢自定义", hot[0]=="我的模型" and hot.index("大模型")>0, hot[:4])
+    SETTINGS["offline"]=True
+    check("纯离线热词失效", "大模型" not in texts(pinyin_candidates("damoxing")))
+    reset_personal()
+    # 表情联想开关
+    check("表情联想nihao", "👋" in texts(pinyin_candidates("nihao")) and texts(pinyin_candidates("nihao"))[0]=="你好")
+    SETTINGS["emoji"]=False
+    check("表情关不出", "👋" not in texts(pinyin_candidates("nihao")))
+    reset_personal()
+    # 学习开关关后不加权
+    SETTINGS["learning"]=False
+    for _ in range(6): learn("mai","卖")
+    check("学习关不调频", learn_bonus("mai","卖")==0)
+    reset_personal()
+    # 短输入验收（权重全默认时不回退）
+    check("验收65/64426/nihao/wo/w", texts(t9_candidates("65"))[0]=="OK" and texts(t9_candidates("64426"))[0]=="你好" and texts(pinyin_candidates("nihao"))[0]=="你好" and texts(pinyin_candidates("wo"))[0]=="我" and texts(pinyin_candidates("w"))[0]=="我")
+    # 静态接线：菜单/开关/密码/离线语音/版本
+    view=(KB/"KeyboardView.swift").read_text(); ctrl=(KB/"KeyboardViewController.swift").read_text()
+    voice=(KB/"VoiceInput.swift").read_text(); proj=(KB.parent/"project.yml").read_text()
+    check("长按菜单四项", all(x in view for x in ["固定置顶","删除该词","加自定义短语","复制"]))
+    check("设置开关齐全", all(x in view for x in ["纯离线","联网能力","热词","模糊拼音","个人学习","表情联想","按键反馈"]))
+    check("密码框不记录接线", "isSecureTextEntry" in ctrl and "actions.isSecure()" in view)
+    check("纯离线语音端上", "requiresOnDeviceRecognition" in voice)
+    check("润色面板如实标注", "未接入在线翻译" in view and "本地规则" in view)
+    check("版本7.4/704三处", proj.count('MARKETING_VERSION: "7.4"')==3 and proj.count('CURRENT_PROJECT_VERSION: "704"')==3)
     # 语音修正
     check("语音同音+口头禅", voice_correct("嗯那个容耀手机多少钱")=="荣耀手机多少钱？", voice_correct("嗯那个容耀手机多少钱"))
     check("语音金额不误删额", voice_correct("金额是三千五百块钱")=="金额是3500元。", voice_correct("金额是三千五百块钱"))
