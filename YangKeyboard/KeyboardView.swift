@@ -1,7 +1,8 @@
 import SwiftUI
 import UIKit
+import WebKit
 
-/// YANG 键盘主界面（6.2 按微信输入法截图重做）：
+/// YANG 键盘主界面（6.3 输入法完全重构）：
 /// 浅灰底 + 白键（圆角 10、轻阴影）+ 灰功能键，
 /// 深色模式适配；默认九宫格（T9），可切 26 键拼音 /
 /// 英文 26 键（键盘选择面板，持久化）。
@@ -10,10 +11,20 @@ import UIKit
 /// 「定制工具栏」里勾选增减，持久化到 App Group。
 /// 左上按钮展开 4×2 大卡功能面板，再点收回键盘。
 ///
-/// 输入上屏链路（6.1「输入不了」修复，见报告）：
-/// - 拼音/T9 组字时候选栏必现，首选可点、空格上屏
-///   首选；词库无候选时组字串本身就是可点候选，
-///   永远有上屏出口，不会敲了没反应。
+/// 输入上屏链路（6.3 新引擎 ImeEngine）：
+/// - DP 切分整句候选置首，候选带 consumed：选
+///   候选只消耗一段，剩余组字继续出候选，连续
+///   打长句永不无候选；组字串显示切分 ni'hao'ma。
+/// - 顶栏同高 morph：工具栏/候选栏/语音条同为
+///   44 高互相淡入滑动，不跳版；候选可横滑，右
+///   侧箭头展开候选网格；首选高亮。
+/// - 按键按下缩放+变色 spring，26 键气泡预览、
+///   上滑/长按出数字符号，空格左右滑移光标，
+///   删除长按连删加速，面板切换滑动淡入。
+/// - 语音：WebView getUserMedia 采集 PCM 喂系统
+///   识别（原生录音在扩展被系统禁），失败明确
+///   报错并可跳主 App yang://voice 兜底，回来
+///   打开键盘自动上屏 pending。
 /// - 工具栏去掉 iOS 26 interactive glass 覆盖层
 ///   （扩展里可能吞/延迟点击），全部普通 Button +
 ///   全键面 contentShape。
@@ -43,6 +54,7 @@ enum KBLayout: String, CaseIterable {
 enum KBPanel: Equatable {
     case feature, emoji, clipboard, phrases, handwriting
     case voice, settings, keyboardSelect, customize, numbers
+    case candidates
 }
 
 enum KBOneHand: String, CaseIterable {
@@ -179,6 +191,8 @@ struct KBActions {
     var fullAccess: () -> Bool
     var switchKey: () -> Bool
     var returnText: () -> String
+    var moveCursor: (Int) -> Void
+    var consumePendingVoice: () -> String?
 
     var hasFullAccess: Bool { fullAccess() }
     var needsSwitchKey: Bool { switchKey() }
@@ -226,32 +240,36 @@ struct KeyboardView: View {
     @State private var strokes: [[CGPoint]] = []
     @State private var currentStroke: [CGPoint] = []
     @State private var lookupPinyin = ""
+    /// T9 拼音筛选（首段音节），改数字/选词时清除。
+    @State private var t9Filter: String?
+    /// 键盘每次出现 +1，强制刷新回车文案等现读状态。
+    @State private var refreshTick = 0
+    @State private var lastHapticAt = Date.distantPast
 
     private var composing: Bool {
         panel == nil && (!composition.isEmpty
             || !t9Digits.isEmpty || !englishWord.isEmpty)
     }
 
-    /// 候选：词库结果 + 兜底（组字串本身可上屏）。
-    private var candidates: [String] {
+    /// 引擎结果：候选（带 consumed）+ 切分显示 +
+    /// T9 拼音筛选选项。组字串再长也有候选。
+    private var imeResult: ImeResult {
         switch settings.layout {
         case .english:
-            return PinyinLexicon.englishCandidates(
-                for: englishWord)
+            return ImeResult(candidates:
+                ImeEngine.shared.englishCandidates(
+                    for: englishWord))
         case .qwerty:
-            var list = PinyinLexicon.candidates(for: composition)
-            if !composition.isEmpty,
-               !list.contains(composition) {
-                list.append(composition)
-            }
-            return list
+            return ImeEngine.shared
+                .pinyinCandidates(for: composition)
         case .t9:
-            var list = PinyinLexicon.t9Candidates(for: t9Digits)
-            if !t9Digits.isEmpty, !list.contains(t9Digits) {
-                list.append(t9Digits)
-            }
-            return list
+            return ImeEngine.shared.t9Candidates(
+                for: t9Digits, syllableFilter: t9Filter)
         }
+    }
+
+    private var candidates: [ImeCandidate] {
+        imeResult.candidates
     }
 
     var body: some View {
@@ -268,12 +286,17 @@ struct KeyboardView: View {
             ZStack(alignment: alignment) {
                 KBColor.background
                 VStack(spacing: 5) {
-                    toolbar
-                    if composing { candidateBar }
+                    topBar
                     panelView
                         .frame(maxWidth: .infinity,
                                maxHeight: .infinity)
+                        .transition(.opacity.combined(
+                            with: .move(edge: .bottom)))
+                        .id(panelID)
                 }
+                .animation(.spring(response: 0.32,
+                                   dampingFraction: 0.86),
+                           value: panelID)
                 .padding(.horizontal, settings.floating ? 10 : 6)
                 .padding(.vertical, settings.floating ? 8 : 5)
                 .frame(width: contentW,
@@ -283,13 +306,90 @@ struct KeyboardView: View {
                     cornerRadius: settings.floating ? 24 : 0,
                     style: .continuous))
                 .padding(.horizontal, settings.floating ? 8 : 0)
+                // 语音采集隐藏 WebView：挂在层级里
+                // getUserMedia 才可能工作，2×2 近透明、
+                // 不接点击。
+                VoiceWebView(webView: voice.webView)
+                    .frame(width: 2, height: 2)
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
             }
             .frame(width: totalW,
                    height: CGFloat(settings.height))
         }
         .frame(height: CGFloat(settings.height))
-        .onAppear { loadCustomPhrases() }
+        .onAppear {
+            loadCustomPhrases()
+            consumePendingVoice()
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .yangKeyboardWillAppear)) { _ in
+            refreshTick += 1
+            consumePendingVoice()
+        }
+        .onChange(of: composing) { isComposing in
+            if !isComposing, panel == .candidates {
+                panel = nil
+            }
+        }
         .onDisappear { voice.cancel() }
+    }
+
+    private var panelID: String {
+        switch panel {
+        case .none: return "keys-\(settings.layout.rawValue)"
+        case .feature: return "feature"
+        case .emoji: return "emoji"
+        case .clipboard: return "clipboard"
+        case .phrases: return "phrases"
+        case .handwriting: return "handwriting"
+        case .voice: return "voice"
+        case .settings: return "settings"
+        case .keyboardSelect: return "keyboardSelect"
+        case .customize: return "customize"
+        case .numbers: return "numbers"
+        case .candidates: return "candidates"
+        }
+    }
+
+    /// 顶栏同高 morph（44）：组字时候选栏、录音时
+    /// 语音条、平时工具栏，互相淡入滑动不跳版。
+    private var topBar: some View {
+        ZStack {
+            if voice.isListening {
+                listeningBar
+                    .transition(.opacity.combined(
+                        with: .offset(y: 6)))
+            } else if composing || panel == .candidates {
+                candidateBar
+                    .transition(.opacity.combined(
+                        with: .offset(y: 6)))
+            } else {
+                toolbar
+                    .transition(.opacity.combined(
+                        with: .offset(y: -6)))
+            }
+        }
+        .frame(height: 44)
+        .animation(.spring(response: 0.3,
+                           dampingFraction: 0.85),
+                   value: voice.isListening)
+        .animation(.spring(response: 0.3,
+                           dampingFraction: 0.85),
+                   value: composing)
+        .animation(.spring(response: 0.3,
+                           dampingFraction: 0.85),
+                   value: panel == .candidates)
+    }
+
+    /// 主 App 语音兜底的 pending 文本：键盘出现时
+    /// 自动插入并清除（控制器侧查完全访问）。
+    private func consumePendingVoice() {
+        if let text = actions.consumePendingVoice(),
+           !text.isEmpty {
+            actions.insert(text)
+            haptic()
+        }
     }
 
     // MARK: - 工具栏（白色圆形图标，默认少数）
@@ -343,7 +443,7 @@ struct KeyboardView: View {
                 }
             }
         }
-        .frame(height: 40)
+        .frame(height: 44)
     }
 
     private func circleButton(symbol: String, label: String,
@@ -416,28 +516,148 @@ struct KeyboardView: View {
     // MARK: - 候选栏 / 语音条
 
     private var candidateBar: some View {
-        HStack(spacing: 6) {
-            Text(settings.layout == .t9 ? t9Digits
-                 : settings.layout == .english
-                     ? englishWord : composition)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(KBColor.accent)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(KBColor.keyWhite, in: Capsule())
+        let result = imeResult
+        return HStack(spacing: 6) {
+            // 组字串切分显示（ni'hao'ma / T9 拼音切分），
+            // 点它上屏组字串本身。
+            Button {
+                haptic()
+                if settings.layout == .english {
+                    englishWord = ""
+                    actions.insert(" ")
+                } else if let raw = result.candidates
+                    .last(where: { $0.kind == .raw }) {
+                    pickCandidate(raw)
+                }
+            } label: {
+                Text(settings.layout == .english
+                     ? englishWord
+                     : result.segmented.isEmpty
+                         ? (settings.layout == .t9
+                            ? t9Digits : composition)
+                         : result.segmented)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(KBColor.accent)
+                    .lineLimit(1)
+                    .padding(.horizontal, 9)
+                    .frame(height: 32)
+                    .background(KBColor.keyWhite, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(KBKeyButtonStyle())
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(candidates, id: \.self) { cand in
+                HStack(spacing: 5) {
+                    // T9 拼音筛选 chips（首段音节）。
+                    if settings.layout == .t9,
+                       result.syllableOptions.count > 1 {
+                        ForEach(result.syllableOptions,
+                                id: \.self) { option in
+                            Button {
+                                haptic()
+                                t9Filter =
+                                    t9Filter == option
+                                    ? nil : option
+                            } label: {
+                                Text(option)
+                                    .font(.footnote
+                                        .weight(.semibold))
+                                    .foregroundStyle(
+                                        t9Filter == option
+                                        ? Color.white
+                                        : KBColor.secondary)
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 28)
+                                    .background(
+                                        t9Filter == option
+                                        ? KBColor.accent
+                                        : KBColor.keyGray
+                                            .opacity(0.55),
+                                        in: Capsule())
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(KBKeyButtonStyle())
+                        }
+                        Divider().frame(height: 22)
+                    }
+                    ForEach(Array(result.candidates
+                        .enumerated()), id: \.element.id) {
+                        item in
+                        candidateChip(item.element,
+                                      first: item.offset == 0)
+                    }
+                }
+                .padding(.vertical, 2)
+                .animation(.spring(response: 0.28,
+                                   dampingFraction: 0.85),
+                           value: result.candidates
+                               .map(\.id).joined())
+            }
+            // 展开候选网格 / 收回。
+            circleButton(
+                symbol: panel == .candidates
+                    ? "chevron.up" : "chevron.down",
+                label: panel == .candidates
+                    ? "收回候选" : "展开全部候选") {
+                togglePanel(.candidates)
+            }
+        }
+        .frame(height: 44)
+    }
+
+    private func candidateChip(_ cand: ImeCandidate,
+                               first: Bool) -> some View {
+        Button {
+            pickCandidate(cand)
+        } label: {
+            Text(cand.text)
+                .font(.body.weight(first ? .semibold : .regular))
+                .foregroundStyle(first ? Color.white
+                                 : KBColor.text)
+                .lineLimit(1)
+                .padding(.horizontal, 13)
+                .frame(height: 36)
+                .background(
+                    first ? KBColor.accent : KBColor.keyWhite,
+                    in: RoundedRectangle(cornerRadius: 10,
+                                         style: .continuous))
+                .shadow(color: .black.opacity(0.05),
+                        radius: 1, y: 1)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(KBKeyButtonStyle())
+        .transition(.scale(scale: 0.85)
+            .combined(with: .opacity))
+    }
+
+    /// 候选网格面板：全部候选平铺，选一段后剩余
+    /// 组字继续出候选并留在网格里，选完自动收回。
+    private var candidateGridPanel: some View {
+        VStack(spacing: 6) {
+            panelHeader("全部候选")
+            ScrollView(showsIndicators: false) {
+                LazyVGrid(
+                    columns: [GridItem(
+                        .adaptive(minimum: 64), spacing: 6)],
+                    spacing: 6) {
+                    ForEach(Array(candidates.enumerated()),
+                            id: \.element.id) { item in
                         Button {
-                            pickCandidate(cand)
+                            pickCandidate(item.element)
                         } label: {
-                            Text(cand)
-                                .font(.body)
-                                .foregroundStyle(KBColor.text)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
+                            Text(item.element.text)
+                                .font(.body.weight(
+                                    item.offset == 0
+                                    ? .semibold : .regular))
+                                .foregroundStyle(
+                                    item.offset == 0
+                                    ? Color.white : KBColor.text)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 42)
                                 .background(
-                                    KBColor.keyWhite,
+                                    item.offset == 0
+                                    ? KBColor.accent
+                                    : KBColor.keyWhite,
                                     in: RoundedRectangle(
                                         cornerRadius: 10,
                                         style: .continuous))
@@ -446,78 +666,136 @@ struct KeyboardView: View {
                         .buttonStyle(KBKeyButtonStyle())
                     }
                 }
-                .padding(.vertical, 1)
+                .padding(.vertical, 2)
             }
         }
-        .frame(height: 38)
     }
 
-    /// 长按空格录音时显示在按键上方：实时文字 + 停止上屏
-    /// （松手也会结束上屏，按钮是兜底）。
+    /// 长按空格/语音面板录音时顶栏 morph 成语音条：
+    /// 波形 + 实时文字 + 停止上屏（松手也会上屏）。
     private var listeningBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 9) {
             Circle().fill(Color.red)
                 .frame(width: 9, height: 9)
+                .scaleEffect(1 + voice.level * 0.7)
+                .animation(.easeOut(duration: 0.08),
+                           value: voice.level)
+            waveformBars(height: 26)
             Text(voice.transcript.isEmpty
-                 ? "正在听…松手上屏" : voice.transcript)
+                 ? (voice.state == .starting
+                    ? "正在启动麦克风…" : "正在听…松手上屏")
+                 : voice.transcript)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(KBColor.text)
                 .lineLimit(1)
-            Spacer()
+            Spacer(minLength: 4)
             Button("停止上屏") { finishVoiceInsert() }
                 .font(.footnote.weight(.bold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .frame(height: 32)
                 .background(KBColor.accent, in: Capsule())
-                .buttonStyle(.plain)
+                .buttonStyle(KBKeyButtonStyle())
         }
         .padding(.horizontal, 12)
-        .frame(height: 38)
+        .frame(height: 44)
         .background(KBColor.keyWhite,
                     in: RoundedRectangle(cornerRadius: 12,
                                          style: .continuous))
     }
 
-    private func pickCandidate(_ cand: String) {
+    private func waveformBars(height: CGFloat) -> some View {
+        HStack(spacing: 2.5) {
+            ForEach(Array(voice.levels.suffix(14).enumerated()),
+                    id: \.offset) { item in
+                Capsule()
+                    .fill(KBColor.accent)
+                    .frame(width: 3,
+                           height: max(3, item.element * height))
+            }
+        }
+        .frame(height: height)
+        .animation(.easeOut(duration: 0.08),
+                   value: voice.levels)
+    }
+
+    /// 选候选：只消耗 consumed 段，剩余组字保留
+    /// 继续出候选；同时学习调频。
+    private func pickCandidate(_ cand: ImeCandidate) {
         haptic()
         switch settings.layout {
         case .english:
             for _ in englishWord { actions.deleteBackward() }
-            actions.insert(cand + " ")
+            actions.insert(cand.text + " ")
             englishWord = ""
         case .qwerty:
-            actions.insert(cand)
-            composition = ""
+            actions.insert(cand.text)
+            ImeEngine.shared.learn(code: cand.code,
+                                   text: cand.text)
+            composition = String(
+                composition.dropFirst(
+                    min(cand.consumed, composition.count)))
         case .t9:
-            actions.insert(cand)
-            t9Digits = ""
+            actions.insert(cand.text)
+            ImeEngine.shared.learn(code: cand.code,
+                                   text: cand.text)
+            t9Digits = String(
+                t9Digits.dropFirst(
+                    min(cand.consumed, t9Digits.count)))
+            t9Filter = nil
+        }
+        // 候选网格里选完最后一段自动收回键盘。
+        if panel == .candidates, !composing {
+            panel = nil
         }
     }
 
     private func haptic() {
         guard actions.hasFullAccess else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        // 连删等高频调用节流，避免震动叠成一片。
+        let now = Date()
+        guard now.timeIntervalSince(lastHapticAt) > 0.045
+        else { return }
+        lastHapticAt = now
+        UIImpactFeedbackGenerator(style: .light)
+            .impactOccurred()
     }
 
     private func clearComposition() {
         composition = ""
         t9Digits = ""
         englishWord = ""
+        t9Filter = nil
     }
 
-    /// 组字未上屏时先上屏首选（标点/换行前调用）。
+    /// 组字未上屏时先上屏整句首选（标点/换行前调用）。
     private func commitFirstCandidate() {
         if settings.layout == .qwerty, !composition.isEmpty {
-            actions.insert(candidates.first ?? composition)
-            composition = ""
+            if let first = candidates.first {
+                pickCandidate(first)
+                // 首选只消耗一段时，剩余继续上屏首选，
+                // 直到组字清空（长句标点前整句上屏）。
+                while !composition.isEmpty,
+                      let next = candidates.first {
+                    pickCandidate(next)
+                }
+            } else {
+                actions.insert(composition)
+                composition = ""
+            }
         } else if settings.layout == .t9, !t9Digits.isEmpty {
             // 首选若是数字串兜底，标点前不上屏数字。
             if let first = candidates.first,
-               first != t9Digits {
-                actions.insert(first)
+               first.kind != .raw {
+                pickCandidate(first)
+                while !t9Digits.isEmpty,
+                      let next = candidates.first,
+                      next.kind != .raw {
+                    pickCandidate(next)
+                }
             }
             t9Digits = ""
+            t9Filter = nil
         }
         englishWord = ""
     }
@@ -528,10 +806,8 @@ struct KeyboardView: View {
     private var panelView: some View {
         switch panel {
         case .none:
-            VStack(spacing: 5) {
-                if voice.isListening { listeningBar }
-                keyboardKeys
-            }
+            keyboardKeys
+        case .candidates: candidateGridPanel
         case .feature: featurePanel
         case .keyboardSelect: keyboardSelectPanel
         case .customize: customizePanel
@@ -831,37 +1107,25 @@ struct KeyboardView: View {
 
     private func t9Key(label: String, digit: String)
         -> some View {
-        Button {
-            haptic()
-            if digit == "1" {
-                openPanel(.numbers)
-            } else {
-                t9Digits += digit
-            }
-        } label: {
-            ZStack(alignment: .topTrailing) {
-                Text(label)
-                    .font(.system(size: 19, weight: .medium,
-                                  design: .rounded))
-                    .foregroundStyle(KBColor.text)
-                    .frame(maxWidth: .infinity,
-                           maxHeight: .infinity)
-                Text(digit)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(KBColor.secondary)
-                    .padding(.top, 4)
-                    .padding(.trailing, 6)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(KBColor.keyWhite,
-                        in: RoundedRectangle(
-                            cornerRadius: 10,
-                            style: .continuous))
-            .shadow(color: .black.opacity(0.07), radius: 1, y: 1)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(KBKeyButtonStyle())
-        .accessibilityLabel(label)
+        T9KeyView(
+            label: label, digit: digit,
+            fill: KBColor.keyWhite, textColor: KBColor.text,
+            secondary: KBColor.secondary,
+            onTap: {
+                haptic()
+                if digit == "1" {
+                    openPanel(.numbers)
+                } else if t9Digits.count < 48 {
+                    t9Digits += digit
+                    t9Filter = nil
+                }
+            },
+            onLongPress: {
+                // 长按九宫格直接上屏数字。
+                haptic()
+                commitFirstCandidate()
+                actions.insert(digit)
+            })
     }
 
     // MARK: - 26 键（拼音 / 英文）
@@ -907,32 +1171,61 @@ struct KeyboardView: View {
         .frame(maxHeight: .infinity)
     }
 
+    /// 26 键上滑/长按符号表（顶行数字，其余常用符号）。
+    private func symbolForLetter(_ ch: Character) -> String {
+        switch ch {
+        case "q": return "1"
+        case "w": return "2"
+        case "e": return "3"
+        case "r": return "4"
+        case "t": return "5"
+        case "y": return "6"
+        case "u": return "7"
+        case "i": return "8"
+        case "o": return "9"
+        case "p": return "0"
+        case "a": return "@"
+        case "s": return "#"
+        case "d": return "$"
+        case "f": return "%"
+        case "g": return "&"
+        case "h": return "-"
+        case "j": return "+"
+        case "k": return "("
+        case "l": return ")"
+        case "z": return "*"
+        case "x": return "\""
+        case "c": return "'"
+        case "v": return ":"
+        case "b": return ";"
+        case "n": return "，"
+        case "m": return "。"
+        default: return ""
+        }
+    }
+
     private func letterKey(_ ch: Character) -> some View {
         let label = settings.layout == .english && shifted
             ? String(ch).uppercased() : String(ch)
-        return Button {
-            tapLetter(ch)
-        } label: {
-            Text(label)
-                .font(.system(size: 21, design: .rounded))
-                .foregroundStyle(KBColor.text)
-                .frame(maxWidth: .infinity,
-                       maxHeight: .infinity)
-                .background(KBColor.keyWhite,
-                            in: RoundedRectangle(
-                                cornerRadius: 10,
-                                style: .continuous))
-                .shadow(color: .black.opacity(0.07),
-                        radius: 1, y: 1)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(KBKeyButtonStyle())
+        let symbol = symbolForLetter(ch)
+        return LetterKeyView(
+            label: label, symbol: symbol,
+            fill: KBColor.keyWhite, textColor: KBColor.text,
+            accent: KBColor.accent,
+            onTap: { tapLetter(ch) },
+            onSymbol: {
+                haptic()
+                commitFirstCandidate()
+                actions.insert(symbol)
+            })
     }
 
     private func tapLetter(_ ch: Character) {
         haptic()
         if settings.layout == .qwerty {
-            composition.append(ch)
+            if composition.count < 48 {
+                composition.append(ch)
+            }
         } else {
             let s = shifted ? String(ch).uppercased()
                 : String(ch)
@@ -976,6 +1269,7 @@ struct KeyboardView: View {
         haptic()
         if settings.layout == .t9, !t9Digits.isEmpty {
             t9Digits.removeLast()
+            t9Filter = nil
         } else if settings.layout == .qwerty,
                   !composition.isEmpty {
             composition.removeLast()
@@ -1038,16 +1332,21 @@ struct KeyboardView: View {
             listening: voice.isListening,
             onTap: { tapSpace() },
             onLongPressStart: { startVoiceFromSpace() },
-            onLongPressEnd: { finishVoiceInsert() })
+            onLongPressEnd: { finishVoiceInsert() },
+            onCursorMove: { offset in
+                actions.moveCursor(offset)
+            })
     }
 
     private func tapSpace() {
         haptic()
-        if settings.layout == .t9, !t9Digits.isEmpty {
-            pickCandidate(candidates.first ?? t9Digits)
+        if settings.layout == .t9, !t9Digits.isEmpty,
+           let first = candidates.first {
+            pickCandidate(first)
         } else if settings.layout == .qwerty,
-                  !composition.isEmpty {
-            pickCandidate(candidates.first ?? composition)
+                  !composition.isEmpty,
+                  let first = candidates.first {
+            pickCandidate(first)
         } else {
             actions.insert(" ")
             englishWord = ""
@@ -1459,7 +1758,9 @@ customPhrases, forKey: "yang-kb-phrases")
             return out
         }()
         let byPinyin = lookupPinyin.isEmpty
-            ? [] : PinyinLexicon.candidates(for: lookupPinyin)
+            ? [] : ImeEngine.shared
+                .pinyinCandidates(for: lookupPinyin)
+                .candidates.map(\.text)
         return HStack(spacing: 8) {
             VStack(spacing: 6) {
                 ZStack {
@@ -1649,18 +1950,32 @@ customPhrases, forKey: "yang-kb-phrases")
                             in: Circle())
                         .shadow(color: KBColor.accent.opacity(0.35),
                                 radius: 10, y: 4)
+                        .scaleEffect(voice.isListening
+                            ? 1 + voice.level * 0.18 : 1)
+                        .animation(.easeOut(duration: 0.08),
+                                   value: voice.level)
                         .contentShape(Circle())
                 }
                 .buttonStyle(KBKeyButtonStyle())
                 .accessibilityLabel(voice.isListening
                                     ? "停止并上屏" : "开始语音")
-                Text(voice.isListening
-                     ? "正在听…说完点停止，自动上屏"
-                     : "点麦克风说话，或回键盘长按空格录音")
+                if voice.isListening {
+                    waveformBars(height: 34)
+                }
+                Text(voice.state == .starting
+                     ? "正在启动麦克风…"
+                     : voice.isListening
+                        ? "正在听…说完点停止，自动上屏"
+                        : "点麦克风说话，或回键盘长按空格录音松手上屏")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(voice.isListening
                                      ? Color.red
                                      : KBColor.secondary)
+                if !voice.captureRoute.isEmpty {
+                    Text(voice.captureRoute)
+                        .font(.caption2)
+                        .foregroundStyle(KBColor.secondary)
+                }
                 if !voice.transcript.isEmpty {
                     Text(voice.transcript)
                         .font(.body)
@@ -1673,6 +1988,8 @@ customPhrases, forKey: "yang-kb-phrases")
                                     in: RoundedRectangle(
                                         cornerRadius: 14,
                                         style: .continuous))
+                        .transition(.opacity.combined(
+                            with: .scale(scale: 0.95)))
                 }
                 if case .denied(let reason) = voice.state {
                     Text(reason)
@@ -1681,8 +1998,23 @@ customPhrases, forKey: "yang-kb-phrases")
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 12)
                 }
+                // 兜底主按钮：跳主 App 录音，回来自动上屏。
+                Button {
+                    haptic()
+                    actions.openURL("yang://voice")
+                } label: {
+                    Label("打开 YANG 语音（主 App 录音，回来自动上屏）",
+                          systemImage: "mic.circle.fill")
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .frame(height: 38)
+                        .background(KBColor.accent, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(KBKeyButtonStyle())
                 HStack(spacing: 8) {
-                    smallPanelButton("打开 YANG 授权/下载模型") {
+                    smallPanelButton("授权/下载模型") {
                         actions.openURL("yang://keyboard")
                     }
                     smallPanelButton("切系统键盘听写") {
@@ -1693,13 +2025,17 @@ customPhrases, forKey: "yang-kb-phrases")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(KBColor.accent)
                     .multilineTextAlignment(.center)
-                Text("离线模型在 YANG 设置 → YANG 键盘按需下载（SenseVoice 约230MB / Zipformer 约27MB）。键盘语音需完全访问 + YANG 已获麦克风/语音授权。")
+                Text("键盘内语音走 WebView 麦克风采集 + 系统语音识别，需完全访问 + YANG 已获麦克风/语音授权；采不到声音会明确报错并指到主 App 兜底。离线模型推理引擎仍未接入（SenseVoice 约230MB / Zipformer 约27MB 在 YANG 设置按需下载），不会假装离线。")
                     .font(.caption2)
                     .foregroundStyle(KBColor.secondary)
                     .multilineTextAlignment(.center)
+                    .padding(.horizontal, 10)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 4)
+            .animation(.spring(response: 0.3,
+                               dampingFraction: 0.85),
+                       value: voice.transcript.isEmpty)
         }
         .onAppear { voiceModels.refresh() }
     }
@@ -1826,20 +2162,215 @@ customPhrases, forKey: "yang-kb-phrases")
     }
 }
 
-/// 键帽按压反馈：只变暗，不缩放（缩放会让命中区域
-/// 在扩展里漂移，是「点了没反应」的嫌疑之一）。
+/// 键帽按压反馈：按下缩放 + 变暗 spring，松开弹回。
+/// 缩放只作用于渲染层（scaleEffect 不改变布局与
+/// 命中区域），不会让点击漂移。
 struct KBKeyButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .opacity(configuration.isPressed ? 0.55 : 1)
-            .animation(.easeOut(duration: 0.06),
+            .scaleEffect(configuration.isPressed ? 0.93 : 1)
+            .opacity(configuration.isPressed ? 0.72 : 1)
+            .animation(.spring(response: 0.22,
+                               dampingFraction: 0.72),
                        value: configuration.isPressed)
     }
 }
 
-/// 删除键：按下立即删一字，长按连删，松手即停。
-/// 用 DragGesture(minimumDistance: 0) 拿按下/松开，
-/// 不用 tap+longPress 组合手势（会互相延迟/吞点击）。
+/// 26 键字母键：按下气泡预览（放大字母浮在键上方），
+/// 上滑超过阈值或长按 0.45s 气泡切成符号、松手
+/// 上屏符号；普通点按上屏字母/进组字。
+struct LetterKeyView: View {
+    var label: String
+    var symbol: String
+    var fill: Color
+    var textColor: Color
+    var accent: Color
+    var onTap: () -> Void
+    var onSymbol: () -> Void
+
+    @State private var pressing = false
+    @State private var swipedUp = false
+    @State private var longPressed = false
+    @State private var timer: Timer?
+
+    private var symbolArmed: Bool { swipedUp || longPressed }
+
+    var body: some View {
+        Text(label)
+            .font(.system(size: 21, design: .rounded))
+            .foregroundStyle(symbolArmed ? Color.white
+                             : textColor)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(symbolArmed ? accent : fill,
+                        in: RoundedRectangle(
+                            cornerRadius: 10, style: .continuous))
+            .shadow(color: .black.opacity(0.07),
+                    radius: 1, y: 1)
+            .scaleEffect(pressing ? 0.93 : 1)
+            .overlay(alignment: .top) {
+                if pressing {
+                    Text(symbolArmed ? symbol
+                         : label.uppercased())
+                        .font(.system(size: 30, weight: .medium,
+                                      design: .rounded))
+                        .foregroundStyle(textColor)
+                        .frame(width: 52, height: 56)
+                        .background(
+                            fill,
+                            in: RoundedRectangle(
+                                cornerRadius: 14,
+                                style: .continuous))
+                        .shadow(color: .black.opacity(0.18),
+                                radius: 8, y: 3)
+                        .offset(y: -62)
+                        .transition(.scale(scale: 0.6,
+                                           anchor: .bottom)
+                            .combined(with: .opacity))
+                        .allowsHitTesting(false)
+                }
+            }
+            .zIndex(pressing ? 10 : 0)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    if !pressing {
+                        pressing = true
+                        swipedUp = false
+                        longPressed = false
+                        timer?.invalidate()
+                        timer = Timer.scheduledTimer(
+                            withTimeInterval: 0.45,
+                            repeats: false) { _ in
+                            longPressed = true
+                        }
+                    }
+                    if value.translation.height < -26 {
+                        swipedUp = true
+                    } else if value.translation.height > -8 {
+                        swipedUp = false
+                    }
+                }
+                .onEnded { _ in
+                    timer?.invalidate()
+                    timer = nil
+                    let armed = symbolArmed
+                    pressing = false
+                    swipedUp = false
+                    longPressed = false
+                    if armed {
+                        onSymbol()
+                    } else {
+                        onTap()
+                    }
+                })
+            .animation(.spring(response: 0.24,
+                               dampingFraction: 0.75),
+                       value: pressing)
+            .animation(.spring(response: 0.24,
+                               dampingFraction: 0.75),
+                       value: symbolArmed)
+            .accessibilityLabel(label)
+            .accessibilityAddTraits(.isButton)
+    }
+}
+
+/// 九宫格键：点按组字，长按 0.45s 直接上屏数字，
+/// 按下缩放 + 气泡预览数字。
+struct T9KeyView: View {
+    var label: String
+    var digit: String
+    var fill: Color
+    var textColor: Color
+    var secondary: Color
+    var onTap: () -> Void
+    var onLongPress: () -> Void
+
+    @State private var pressing = false
+    @State private var longPressed = false
+    @State private var timer: Timer?
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Text(label)
+                .font(.system(size: 19, weight: .medium,
+                              design: .rounded))
+                .foregroundStyle(longPressed ? Color.white
+                                 : textColor)
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
+            Text(digit)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(longPressed ? Color.white
+                                 : secondary)
+                .padding(.top, 4)
+                .padding(.trailing, 6)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(longPressed ? KBColor.accent : fill,
+                    in: RoundedRectangle(
+                        cornerRadius: 10, style: .continuous))
+        .shadow(color: .black.opacity(0.07), radius: 1, y: 1)
+        .scaleEffect(pressing ? 0.94 : 1)
+        .overlay(alignment: .top) {
+            if pressing {
+                Text(digit)
+                    .font(.system(size: 30, weight: .medium,
+                                  design: .rounded))
+                    .foregroundStyle(textColor)
+                    .frame(width: 52, height: 56)
+                    .background(
+                        fill,
+                        in: RoundedRectangle(
+                            cornerRadius: 14,
+                            style: .continuous))
+                    .shadow(color: .black.opacity(0.18),
+                            radius: 8, y: 3)
+                    .offset(y: -62)
+                    .transition(.scale(scale: 0.6,
+                                       anchor: .bottom)
+                        .combined(with: .opacity))
+                    .allowsHitTesting(false)
+            }
+        }
+        .zIndex(pressing ? 10 : 0)
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 0)
+            .onChanged { _ in
+                guard !pressing else { return }
+                pressing = true
+                longPressed = false
+                timer?.invalidate()
+                timer = Timer.scheduledTimer(
+                    withTimeInterval: 0.45,
+                    repeats: false) { _ in
+                    longPressed = true
+                }
+            }
+            .onEnded { _ in
+                timer?.invalidate()
+                timer = nil
+                let wasLong = longPressed
+                pressing = false
+                longPressed = false
+                if wasLong {
+                    onLongPress()
+                } else {
+                    onTap()
+                }
+            })
+        .animation(.spring(response: 0.24,
+                           dampingFraction: 0.75),
+                   value: pressing)
+        .animation(.spring(response: 0.24,
+                           dampingFraction: 0.75),
+                   value: longPressed)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(.isButton)
+    }
+}
+
+/// 删除键：按下立即删一字，长按连删并加速
+/// （0.09s → 0.05s → 0.03s），松手即停。
 struct DeleteKeyView: View {
     var fill: Color
     var textColor: Color
@@ -1847,6 +2378,7 @@ struct DeleteKeyView: View {
 
     @State private var timer: Timer?
     @State private var pressing = false
+    @State private var repeatCount = 0
 
     var body: some View {
         Image(systemName: "delete.left")
@@ -1855,21 +2387,19 @@ struct DeleteKeyView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(fill, in: RoundedRectangle(
                 cornerRadius: 10, style: .continuous))
-            .opacity(pressing ? 0.55 : 1)
+            .scaleEffect(pressing ? 0.93 : 1)
+            .opacity(pressing ? 0.7 : 1)
+            .animation(.spring(response: 0.22,
+                               dampingFraction: 0.72),
+                       value: pressing)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { _ in
                     guard !pressing else { return }
                     pressing = true
+                    repeatCount = 0
                     onDelete()
-                    timer?.invalidate()
-                    timer = Timer.scheduledTimer(
-                        withTimeInterval: 0.45,
-                        repeats: false) { _ in
-                        timer = Timer.scheduledTimer(
-                            withTimeInterval: 0.09,
-                            repeats: true) { _ in onDelete() }
-                    }
+                    scheduleRepeat(after: 0.45)
                 }
                 .onEnded { _ in
                     pressing = false
@@ -1879,12 +2409,25 @@ struct DeleteKeyView: View {
             .accessibilityLabel("删除")
             .accessibilityAddTraits(.isButton)
     }
+
+    private func scheduleRepeat(after delay: TimeInterval) {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(
+            withTimeInterval: delay, repeats: false) { _ in
+            repeatCount += 1
+            onDelete()
+            // 连删加速：删得越多间隔越短。
+            let next: TimeInterval = repeatCount < 6 ? 0.09
+                : repeatCount < 16 ? 0.05 : 0.03
+            scheduleRepeat(after: next)
+        }
+    }
 }
 
 /// 空格键（微信式）：中间麦克风图标；短按 = 空格/
-/// 选首候选，长按 0.35s 开始录音，松手结束上屏。
-/// DragGesture(minimumDistance: 0) 区分短/长按，
-/// 录音中键面变红提示。
+/// 选首候选，长按 0.35s 开始录音松手上屏，
+/// 左右滑动移动光标（每滑约 12pt 移一字，
+/// 滑过阈值后不再触发点按/长按语音）。
 struct SpaceKeyView: View {
     var fill: Color
     var textColor: Color
@@ -1892,14 +2435,17 @@ struct SpaceKeyView: View {
     var onTap: () -> Void
     var onLongPressStart: () -> Void
     var onLongPressEnd: () -> Void
+    var onCursorMove: (Int) -> Void
 
     @State private var timer: Timer?
     @State private var pressing = false
     @State private var longPressed = false
+    @State private var cursorMoved = false
+    @State private var lastCursorStep = 0
 
     var body: some View {
         ZStack {
-            Text("空格")
+            Text(cursorMoved ? "◀ ▶" : "空格")
                 .font(.system(size: 14))
                 .foregroundStyle(listening ? Color.white
                                  : textColor)
@@ -1910,25 +2456,50 @@ struct SpaceKeyView: View {
                 .foregroundStyle(listening ? Color.white
                                  : textColor)
                 .offset(x: 26)
+                .scaleEffect(listening ? 1.25 : 1)
+                .animation(.spring(response: 0.3,
+                                   dampingFraction: 0.6),
+                           value: listening)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(listening ? Color.red : fill,
                     in: RoundedRectangle(
                         cornerRadius: 10, style: .continuous))
         .shadow(color: .black.opacity(0.07), radius: 1, y: 1)
-        .opacity(pressing && !longPressed ? 0.6 : 1)
+        .scaleEffect(pressing && !longPressed ? 0.96 : 1)
+        .opacity(pressing && !longPressed ? 0.75 : 1)
+        .animation(.spring(response: 0.22,
+                           dampingFraction: 0.72),
+                   value: pressing)
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0)
-            .onChanged { _ in
-                guard !pressing else { return }
-                pressing = true
-                longPressed = false
-                timer?.invalidate()
-                timer = Timer.scheduledTimer(
-                    withTimeInterval: 0.35,
-                    repeats: false) { _ in
-                    longPressed = true
-                    onLongPressStart()
+            .onChanged { value in
+                if !pressing {
+                    pressing = true
+                    longPressed = false
+                    cursorMoved = false
+                    lastCursorStep = 0
+                    timer?.invalidate()
+                    timer = Timer.scheduledTimer(
+                        withTimeInterval: 0.35,
+                        repeats: false) { _ in
+                        // 已滑动移光标就不再触发语音。
+                        guard !cursorMoved else { return }
+                        longPressed = true
+                        onLongPressStart()
+                    }
+                }
+                // 左右滑移光标：长按录音中不移。
+                guard !longPressed else { return }
+                let step = Int(value.translation.width / 12)
+                if step != lastCursorStep {
+                    if abs(value.translation.width) > 18 {
+                        cursorMoved = true
+                    }
+                    if cursorMoved {
+                        onCursorMove(step - lastCursorStep)
+                    }
+                    lastCursorStep = step
                 }
             }
             .onEnded { _ in
@@ -1938,11 +2509,24 @@ struct SpaceKeyView: View {
                 if longPressed {
                     longPressed = false
                     onLongPressEnd()
-                } else {
+                } else if !cursorMoved {
                     onTap()
                 }
+                cursorMoved = false
+                lastCursorStep = 0
             })
-        .accessibilityLabel("空格，长按语音输入")
+        .accessibilityLabel("空格，长按语音输入，左右滑移动光标")
         .accessibilityAddTraits(.isButton)
     }
+}
+
+/// 语音采集隐藏 WebView 的 SwiftUI 包装（只挂载
+/// VoiceInput 持有的那一个实例，不重建）。
+struct VoiceWebView: UIViewRepresentable {
+    var webView: WKWebView
+    func makeUIView(context: Context) -> WKWebView {
+        webView
+    }
+    func updateUIView(_ uiView: WKWebView,
+                      context: Context) {}
 }

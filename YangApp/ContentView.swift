@@ -37,7 +37,7 @@ struct ContentView: View {
     }
 
     private enum Sheet: Identifiable {
-        case settings
+        case settings, voice
         var id: Self { self }
     }
 
@@ -115,10 +115,20 @@ struct ContentView: View {
         // Home-header day/night preference; auto (nil) follows
         // the system. The dynamic YangTheme tokens do the rest.
         .preferredColorScheme(themeMode.colorScheme)
-        .sheet(item: $activeSheet) { _ in
-            SettingsView(store: store) {
-                activeSheet = nil
-                route = .admin
+        .sheet(item: $activeSheet) { sheet in
+            Group {
+                switch sheet {
+                case .settings:
+                    SettingsView(store: store) {
+                        activeSheet = nil
+                        route = .admin
+                    }
+                case .voice:
+                    // yang://voice：键盘语音兜底录音页，
+                    // 打开自动录，识别后存 pending，
+                    // 回原 App 打开键盘自动上屏。
+                    VoiceCaptureView()
+                }
             }
             // Sheets don't inherit the presenter's scheme.
             .yangThemeScheme()
@@ -196,12 +206,15 @@ struct ContentView: View {
                 route = .accounting
             case "admin": route = .admin
             case "home": route = .home
-            case "keyboard", "voice":
-                // YANG 键盘工具栏/语音面板跳回：直达键盘
-                // 引导页（启用步骤 + 语音授权）。
+            case "keyboard":
+                // YANG 键盘工具栏跳回：直达键盘引导页
+                // （启用步骤 + 语音授权）。
                 UserDefaults.standard.set(
                     true, forKey: "yang-open-keyboard-guide")
                 activeSheet = .settings
+            case "voice":
+                // 键盘语音兜底：直达录音页自动开始。
+                activeSheet = .voice
             case "settings": activeSheet = .settings
             default:
                 route = .home

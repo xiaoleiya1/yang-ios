@@ -118,6 +118,43 @@ enum OfflineVoiceEngine {
     static let isRuntimeLinked = false
 }
 
+/// 主 App 语音兜底的待上屏文本（App Group 共享）：
+/// yang://voice 在主 App 录音识别后存这里，回到
+/// 原 App 打开 YANG 键盘时自动插入并清除。
+/// 键盘侧读取需「允许完全访问」；无完全访问时
+/// 读不到，语音面板会如实提示。
+enum VoicePending {
+    static let textKey = "yang-kb-pending-voice"
+    static let timeKey = "yang-kb-pending-voice-at"
+
+    private static var defaults: UserDefaults {
+        UserDefaults(suiteName: VoiceModelStore.appGroup)
+            ?? .standard
+    }
+
+    static func save(_ text: String) {
+        let trimmed = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        defaults.set(trimmed, forKey: textKey)
+        defaults.set(Date().timeIntervalSince1970,
+                     forKey: timeKey)
+    }
+
+    /// 取出并清除（只上屏一次）；超过 10 分钟的
+    /// 旧文本直接丢弃，避免隔天突然插入。
+    static func consume() -> String? {
+        let text = defaults.string(forKey: textKey)
+        let at = defaults.double(forKey: timeKey)
+        defaults.removeObject(forKey: textKey)
+        defaults.removeObject(forKey: timeKey)
+        guard let text, !text.isEmpty,
+              Date().timeIntervalSince1970 - at < 600
+        else { return nil }
+        return text
+    }
+}
+
 enum VoiceModelState: Equatable {
     case notDownloaded
     case downloading(Double)

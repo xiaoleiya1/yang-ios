@@ -1,61 +1,110 @@
 import Foundation
 import AVFoundation
 import Speech
+import WebKit
 
-/// 键盘内语音识别（系统 SFSpeechRecognizer 兜底）。
+/// 键盘内语音识别（6.3 重构）。
+///
+/// 已知系统限制（用户真机实测）：iOS 键盘扩展里
+/// AVAudioEngine 原生录音被系统禁止，启动报
+/// 2003329396，旧版因此「语音用不了」。
+///
+/// 新路线（与 Raycast iOS 键盘同款思路）：隐藏
+/// WKWebView 里用 getUserMedia 采集麦克风，JS
+/// AudioContext 把 PCM16 分片经 message handler
+/// 传回原生，喂 SFSpeechRecognizer 实时识别。
+/// media capture 权限在 WKUIDelegate 里放行；
+/// 仍需「允许完全访问」+ 主 App 已获麦克风/语音
+/// 识别授权。
+///
+/// 兜底链（任一环失败都不静默）：
+/// 1. WebView 采集 4 秒无 PCM / JS 报错 → 明确
+///    报错，语音面板给出「打开 YANG 语音」按钮；
+/// 2. yang://voice 跳主 App 录音页自动录，识别
+///    结果存 App Group pending，回到原 App 打开
+///    YANG 键盘时自动插入上屏并清除。
 ///
 /// 离线模型（SenseVoice/Zipformer）推理引擎
-/// （sherpa-onnx 运行时）尚未接入，模型下载了也不会
-/// 走离线——面板如实标注，识别一律走系统语音，
-/// 绝不假装离线。引擎接入点 VoiceModels.OfflineVoiceEngine。
-///
-/// 6.2 修复（此前点语音录不上/不出字/不上屏）：
-/// 1. 键盘扩展 Info.plist 缺麦克风/语音识别用途说明
-///    （只有主 App 有）→ 扩展里请求授权直接被拒或
-///    不弹窗。已在 project.yml 扩展 target 补齐。
-/// 2. 停止时 task.cancel() 把最终结果一起丢掉 →
-///    改 endAudio + finish()，等最终结果（最多 1.5s）
-///    再回调上屏；长按空格松手/点停止都自动上屏，
-///    不再要用户多点一次「插入这段话」。
-/// 3. 不查完全访问就开录 → 无完全访问时麦克风根本
-///    不可用却假装在听。先查，缺了明确报错。
-/// 4. 音频会话 .measurement 模式压输入处理 → 改
-///    .record/.default + duckOthers；tap 缓冲 1024
-///    太小易丢帧 → 4096；格式无声道时明确报错。
-/// 5. 授权状态先查后请：已拒绝直接给去设置的话，
-///    不再反复请求一个注定被拒的弹窗。
-/// 6. 识别出错保留已识别文字并回调，不清空不静默。
-final class VoiceInput: ObservableObject {
+/// （sherpa-onnx 运行时）仍未接入，识别走系统
+/// 语音，面板如实标注，绝不假装离线。
+final class VoiceInput: NSObject, ObservableObject {
     enum State: Equatable {
         case idle
+        case starting
         case listening
         case denied(String)
     }
 
     @Published private(set) var state: State = .idle
     @Published private(set) var transcript = ""
+    /// 当前音量 0...1（波形动画用）。
+    @Published private(set) var level: Double = 0
+    /// 最近音量历史（波形条用，旧→新）。
+    @Published private(set) var levels: [Double] =
+        Array(repeating: 0, count: 24)
+    /// 本次采集链路（面板如实标注）。
+    @Published private(set) var captureRoute = ""
+
+    var isListening: Bool {
+        state == .listening || state == .starting
+    }
 
     private let recognizer = SFSpeechRecognizer(
         locale: Locale(identifier: "zh-CN"))
-    private var engine: AVAudioEngine?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var stopCompletion: ((String) -> Void)?
     private var stopTimer: Timer?
+    private var startTimer: Timer?
+    private var receivedPCM = false
 
-    var isListening: Bool { state == .listening }
+    /// 隐藏 WebView：必须挂在键盘视图层级里
+    /// getUserMedia 才可能工作，KeyboardView 以
+    /// 2×2 近透明层嵌入。只建一个，常驻复用。
+    let webView: WKWebView
+
+    override init() {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        let controller = WKUserContentController()
+        config.userContentController = controller
+        webView = WKWebView(frame: CGRect(x: 0, y: 0,
+                                          width: 2, height: 2),
+                            configuration: config)
+        super.init()
+        // 弱引用代理断环：controller 强引用 handler，
+        // handler 若强引用 self 会与 webView 成环。
+        let proxy = WeakScriptHandler(owner: self)
+        controller.add(proxy, name: "yangPCM")
+        controller.add(proxy, name: "yangVoiceEvent")
+        webView.uiDelegate = self
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.isScrollEnabled = false
+        // https baseURL 给页面 secure context，
+        // getUserMedia 只在安全上下文可用。
+        webView.loadHTMLString(
+            Self.captureHTML,
+            baseURL: URL(string: "https://yang.local/"))
+    }
+
+    // MARK: 启动
 
     func start(fullAccess: Bool) {
         guard !isListening else { return }
         transcript = ""
+        level = 0
+        levels = Array(repeating: 0, count: 24)
+        captureRoute = ""
         guard fullAccess else {
             state = .denied(
-                "语音需要「允许完全访问」：系统设置 → 通用 → 键盘 → 键盘 → YANG键盘 → 打开完全访问")
+                "语音需要「允许完全访问」：系统设置 → 通用 → 键盘 → 键盘 → YANG键盘 → 打开完全访问。也可以点下面「打开 YANG 语音」在主 App 里录。")
             return
         }
         guard let recognizer, recognizer.isAvailable else {
             state = .denied(
-                "语音识别服务不可用（检查网络，或切系统键盘用听写）")
+                "语音识别服务不可用（检查网络）。可点「打开 YANG 语音」在主 App 里录，或切系统键盘用听写。")
             return
         }
         switch SFSpeechRecognizer.authorizationStatus() {
@@ -63,7 +112,7 @@ final class VoiceInput: ObservableObject {
             requestMicrophone()
         case .denied, .restricted:
             state = .denied(
-                "语音识别已被拒绝：系统设置 → YANG → 打开「语音识别」，或在 YANG 设置 → YANG 键盘点「语音授权」")
+                "语音识别已被拒绝：系统设置 → YANG → 打开「语音识别」，或点下面「打开 YANG 语音」完成授权后录音。")
         case .notDetermined:
             SFSpeechRecognizer.requestAuthorization {
                 [weak self] status in
@@ -73,12 +122,12 @@ final class VoiceInput: ObservableObject {
                         self.requestMicrophone()
                     } else {
                         self.state = .denied(
-                            "语音识别未授权：打开 YANG 设置 → YANG 键盘点「语音授权」完成授权，再回来")
+                            "语音识别未授权：点下面「打开 YANG 语音」，在主 App 里完成授权再回来。")
                     }
                 }
             }
         @unknown default:
-            state = .denied("语音识别授权状态未知，请到 YANG 里重新授权")
+            state = .denied("语音识别授权状态未知，请到 YANG 里重新授权。")
         }
     }
 
@@ -86,10 +135,10 @@ final class VoiceInput: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         switch session.recordPermission {
         case .granted:
-            beginRecording()
+            beginWebCapture()
         case .denied:
             state = .denied(
-                "麦克风已被拒绝：系统设置 → YANG → 打开「麦克风」，或在 YANG 设置 → YANG 键盘点「语音授权」")
+                "麦克风已被拒绝：系统设置 → YANG → 打开「麦克风」，或点下面「打开 YANG 语音」。")
         case .undetermined:
             if #available(iOS 17.0, *) {
                 AVAudioApplication
@@ -97,10 +146,10 @@ final class VoiceInput: ObservableObject {
                         DispatchQueue.main.async {
                             guard let self else { return }
                             if granted {
-                                self.beginRecording()
+                                self.beginWebCapture()
                             } else {
                                 self.state = .denied(
-                                    "麦克风未授权：打开 YANG 设置 → YANG 键盘点「语音授权」")
+                                    "麦克风未授权：点下面「打开 YANG 语音」在主 App 里授权。")
                             }
                         }
                     }
@@ -110,57 +159,35 @@ final class VoiceInput: ObservableObject {
                     DispatchQueue.main.async {
                         guard let self else { return }
                         if granted {
-                            self.beginRecording()
+                            self.beginWebCapture()
                         } else {
                             self.state = .denied(
-                                "麦克风未授权：打开 YANG 设置 → YANG 键盘点「语音授权」")
+                                "麦克风未授权：点下面「打开 YANG 语音」在主 App 里授权。")
                         }
                     }
                 }
             }
         @unknown default:
-            state = .denied("麦克风授权状态未知，请到 YANG 里重新授权")
+            state = .denied("麦克风授权状态未知，请到 YANG 里重新授权。")
         }
     }
 
-    private func beginRecording() {
+    private func beginWebCapture() {
         guard let recognizer else { return }
         teardown(cancelTask: true)
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .default,
-                                    options: .duckOthers)
-            try session.setActive(
-                true, options: .notifyOthersOnDeactivation)
-        } catch {
-            state = .denied(
-                "录音启动失败：\(error.localizedDescription)")
-            return
-        }
+        receivedPCM = false
+        state = .starting
+        captureRoute = "键盘内采集（WebView 麦克风 → 系统语音）"
+
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.taskHint = .dictation
         if #available(iOS 16.0, *) {
             request.addsPunctuation = true
         }
-        // 不强制端上识别：zh-CN 端上模型未下载时会直接
-        // 失败，联网识别成功率优先（与系统听写一致）。
+        // 不强制端上识别：zh-CN 端上模型未下载时会
+        // 直接失败，联网识别成功率优先。
         self.request = request
-        let engine = AVAudioEngine()
-        self.engine = engine
-        let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0
-        else {
-            state = .denied(
-                "麦克风无输入（确认已开「允许完全访问」且 YANG 已获麦克风授权）")
-            teardown(cancelTask: true)
-            return
-        }
-        input.installTap(onBus: 0, bufferSize: 4096,
-                         format: format) { [weak self] buffer, _ in
-            self?.request?.append(buffer)
-        }
         task = recognizer.recognitionTask(with: request) {
             [weak self] result, error in
             DispatchQueue.main.async {
@@ -173,32 +200,101 @@ final class VoiceInput: ObservableObject {
                     }
                 }
                 if error != nil {
-                    // 出错也把已识别的文字交回去上屏，
-                    // 不清空、不静默失败。
                     if self.stopCompletion != nil {
                         self.finishStop()
                     } else if self.isListening {
                         self.teardown(cancelTask: false)
                         self.state = self.transcript.isEmpty
-                            ? .denied("识别中断，没听清，再试一次")
+                            ? .denied("识别中断，没听清，再试一次；也可以点「打开 YANG 语音」在主 App 里录。")
                             : .idle
                     }
                 }
             }
         }
-        engine.prepare()
-        do {
-            try engine.start()
-            state = .listening
-        } catch {
-            state = .denied(
-                "录音启动失败：\(error.localizedDescription)")
-            teardown(cancelTask: true)
+
+        // JS 侧开始采集；页面未就绪时 yangStart 可能
+        // 还不存在，ready 事件回来后若仍在 starting
+        // 会补调一次（见 handleEvent）。
+        webView.evaluateJavaScript(
+            "window.yangStart && yangStart()",
+            completionHandler: nil)
+
+        // 4 秒收不到 PCM = 采集链路被系统拦下，
+        // 明确报错并指到主 App 兜底，不假装在听。
+        startTimer?.invalidate()
+        startTimer = Timer.scheduledTimer(
+            withTimeInterval: 4, repeats: false) {
+            [weak self] _ in
+            guard let self, self.state == .starting,
+                  !self.receivedPCM else { return }
+            self.teardown(cancelTask: true)
+            self.state = .denied(
+                "键盘内麦克风没采到声音（系统限制）。点下面「打开 YANG 语音」：在主 App 里说话，回到这里打开键盘会自动上屏。")
         }
     }
 
+    // MARK: PCM 接收（JS → 原生）
+
+    fileprivate func handlePCM(base64: String,
+                               sampleRate: Double,
+                               level rawLevel: Double) {
+        guard isListening else { return }
+        if !receivedPCM {
+            receivedPCM = true
+            startTimer?.invalidate()
+            startTimer = nil
+            if state == .starting { state = .listening }
+        }
+        let clamped = min(max(rawLevel, 0), 1)
+        level = clamped
+        levels.removeFirst()
+        levels.append(clamped)
+
+        let rate = sampleRate > 0 ? sampleRate : 48000
+        guard let data = Data(base64Encoded: base64),
+              data.count >= 2,
+              let format = AVAudioFormat(
+                commonFormat: .pcmFormatInt16,
+                sampleRate: rate,
+                channels: 1, interleaved: true)
+        else { return }
+        let frameCount = AVAudioFrameCount(data.count / 2)
+        guard let buffer = AVAudioPCMBuffer(
+            pcmFormat: format, frameCapacity: frameCount)
+        else { return }
+        buffer.frameLength = frameCount
+        if let channel = buffer.int16ChannelData?[0] {
+            data.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    memcpy(channel, base, data.count)
+                }
+            }
+        }
+        request?.append(buffer)
+    }
+
+    fileprivate func handleEvent(_ name: String,
+                                 detail: String) {
+        switch name {
+        case "ready":
+            if state == .starting {
+                webView.evaluateJavaScript(
+                    "window.yangStart && yangStart()",
+                    completionHandler: nil)
+            }
+        case "error":
+            guard isListening else { return }
+            teardown(cancelTask: true)
+            state = .denied(
+                "键盘内麦克风启动失败（\(detail)）。点下面「打开 YANG 语音」在主 App 里录，回来自动上屏。")
+        default:
+            break
+        }
+    }
+
+    // MARK: 停止 / 取消
+
     /// 停止并等最终结果，然后回调文字供上屏。
-    /// 没在录音时直接回调已有文字（可能是空）。
     func stop(completion: @escaping (String) -> Void) {
         guard isListening else {
             completion(transcript)
@@ -206,12 +302,13 @@ final class VoiceInput: ObservableObject {
         }
         stopCompletion = completion
         state = .idle
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine = nil
+        startTimer?.invalidate()
+        startTimer = nil
+        webView.evaluateJavaScript(
+            "window.yangStop && yangStop()",
+            completionHandler: nil)
         request?.endAudio()
         task?.finish()
-        // 最终结果迟迟不来就用当前文字上屏，不卡死。
         stopTimer?.invalidate()
         stopTimer = Timer.scheduledTimer(
             withTimeInterval: 1.5, repeats: false) {
@@ -224,9 +321,12 @@ final class VoiceInput: ObservableObject {
     func cancel() {
         stopTimer?.invalidate()
         stopTimer = nil
+        startTimer?.invalidate()
+        startTimer = nil
         stopCompletion = nil
         teardown(cancelTask: true)
         if isListening { state = .idle }
+        level = 0
     }
 
     private func finishStop() {
@@ -237,19 +337,134 @@ final class VoiceInput: ObservableObject {
         let text = transcript
         teardown(cancelTask: false)
         if isListening { state = .idle }
+        level = 0
         completion?(text)
     }
 
     private func teardown(cancelTask: Bool) {
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine = nil
+        webView.evaluateJavaScript(
+            "window.yangStop && yangStop()",
+            completionHandler: nil)
         request?.endAudio()
         request = nil
         if cancelTask { task?.cancel() }
         task = nil
-        try? AVAudioSession.sharedInstance()
-            .setActive(false,
-                       options: .notifyOthersOnDeactivation)
+    }
+
+    // MARK: 采集页（getUserMedia → PCM16 分片）
+
+    private static let captureHTML = """
+    <!doctype html><html><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width">
+    </head><body><script>
+    var stream = null, ctx = null, node = null, src = null;
+    function post(name, body) {
+      try { window.webkit.messageHandlers[name].postMessage(body); }
+      catch (e) {}
+    }
+    function b64(bytes) {
+      var s = '', chunk = 0x8000;
+      for (var i = 0; i < bytes.length; i += chunk) {
+        s += String.fromCharCode.apply(null,
+          bytes.subarray(i, i + chunk));
+      }
+      return btoa(s);
+    }
+    window.yangStart = function() {
+      if (stream) { return; }
+      if (!navigator.mediaDevices ||
+          !navigator.mediaDevices.getUserMedia) {
+        post('yangVoiceEvent',
+             {name: 'error', detail: 'getUserMedia 不可用'});
+        return;
+      }
+      navigator.mediaDevices.getUserMedia({audio: {
+        echoCancellation: true, noiseSuppression: true,
+        autoGainControl: true
+      }}).then(function(s) {
+        stream = s;
+        ctx = new (window.AudioContext ||
+                   window.webkitAudioContext)();
+        src = ctx.createMediaStreamSource(s);
+        node = ctx.createScriptProcessor(4096, 1, 1);
+        node.onaudioprocess = function(ev) {
+          var input = ev.inputBuffer.getChannelData(0);
+          var pcm = new Int16Array(input.length);
+          var sum = 0;
+          for (var i = 0; i < input.length; i++) {
+            var v = Math.max(-1, Math.min(1, input[i]));
+            pcm[i] = v < 0 ? v * 0x8000 : v * 0x7FFF;
+            sum += v * v;
+          }
+          var rms = Math.sqrt(sum / input.length);
+          post('yangPCM', {
+            b64: b64(new Uint8Array(pcm.buffer)),
+            rate: ctx.sampleRate,
+            level: Math.min(1, rms * 4)
+          });
+        };
+        src.connect(node);
+        node.connect(ctx.destination);
+        if (ctx.state === 'suspended') { ctx.resume(); }
+      }).catch(function(err) {
+        post('yangVoiceEvent', {name: 'error',
+          detail: (err && err.name) ? err.name : '采集被拒'});
+      });
+    };
+    window.yangStop = function() {
+      try { if (node) { node.disconnect(); } } catch (e) {}
+      try { if (src) { src.disconnect(); } } catch (e) {}
+      try { if (ctx) { ctx.close(); } } catch (e) {}
+      if (stream) {
+        stream.getTracks().forEach(function(t) { t.stop(); });
+      }
+      stream = null; ctx = null; node = null; src = null;
+    };
+    post('yangVoiceEvent', {name: 'ready', detail: ''});
+    </script></body></html>
+    """
+}
+
+/// WKUserContentController 强引用 handler，用弱代理
+/// 断环（handler → VoiceInput → webView → controller）。
+private final class WeakScriptHandler: NSObject,
+    WKScriptMessageHandler {
+    weak var owner: VoiceInput?
+    init(owner: VoiceInput) { self.owner = owner }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard let owner,
+              let body = message.body as? [String: Any]
+        else { return }
+        if message.name == "yangPCM" {
+            owner.handlePCM(
+                base64: body["b64"] as? String ?? "",
+                sampleRate: (body["rate"] as? NSNumber)?
+                    .doubleValue ?? 48000,
+                level: (body["level"] as? NSNumber)?
+                    .doubleValue ?? 0)
+        } else if message.name == "yangVoiceEvent" {
+            owner.handleEvent(
+                body["name"] as? String ?? "",
+                detail: body["detail"] as? String ?? "")
+        }
+    }
+}
+
+extension VoiceInput: WKUIDelegate {
+    /// 放行 WebView 内的麦克风采集请求（iOS 15+）。
+    /// 是否真能采到由系统 + 完全访问决定，采不到
+    /// 走 4 秒超时报错 + 主 App 兜底，不假装成功。
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        decisionHandler(.grant)
     }
 }

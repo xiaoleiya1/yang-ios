@@ -55,6 +55,19 @@ final class KeyboardViewController: UIInputViewController {
             },
             returnText: { [weak self] in
                 self?.returnKeyLabel ?? "换行"
+            },
+            moveCursor: { [weak self] offset in
+                // 空格左右滑移动光标。
+                self?.textDocumentProxy
+                    .adjustTextPositionByCharacterOffset(offset)
+            },
+            consumePendingVoice: { [weak self] in
+                // 主 App yang://voice 录好的待上屏文本：
+                // 需完全访问才能读 App Group；无则返回
+                // nil 且不清除（开完全访问后还能上屏）。
+                guard self?.hasFullAccess == true
+                else { return nil }
+                return VoicePending.consume()
             })
 
         let host = UIHostingController(
@@ -92,6 +105,11 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillAppear(animated)
         applyHeight(CGFloat(settings.height))
         refreshAppearance()
+        // 通知 SwiftUI 层：消费主 App 语音 pending、
+        // 刷新回车文案等现读状态。rootView 只建
+        // 一次，onAppear 不保证每次出现都触发。
+        NotificationCenter.default.post(
+            name: .yangKeyboardWillAppear, object: nil)
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
@@ -148,4 +166,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         extensionContext?.open(url, completionHandler: nil)
     }
+}
+
+extension Notification.Name {
+    static let yangKeyboardWillAppear =
+        Notification.Name("yangKeyboardWillAppear")
 }
