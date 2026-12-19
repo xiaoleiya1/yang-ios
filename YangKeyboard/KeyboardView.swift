@@ -172,6 +172,8 @@ struct KeyboardView: View {
     /// 中间不堆按钮；固定后功能面板不再重复）。
     @State private var toolbarPins: [String] = []
     @State private var clipRecord = true
+    /// 候选上方小字筛选：点小字按编码过滤候选。
+    @State private var candidateFilter: String?
     /// T9 拼音筛选（首段音节），改数字/选词时清除。
     @State private var t9Filter: String?
     /// 键盘每次出现 +1，强制刷新回车文案等现读状态。
@@ -228,7 +230,12 @@ struct KeyboardView: View {
     /// （点它上屏原文），候选里不再重复放一条。
     private var displayCandidates: [ImeCandidate] {
         let shown = candidates.filter { $0.kind != .raw }
-        return shown.isEmpty ? candidates : shown
+        let base = shown.isEmpty ? candidates : shown
+        guard let filter = candidateFilter else { return base }
+        let filtered = base.filter {
+            $0.code.hasPrefix(filter)
+        }
+        return filtered.isEmpty ? base : filtered
     }
 
     var body: some View {
@@ -289,12 +296,16 @@ struct KeyboardView: View {
             refreshTick += 1
             consumePendingVoice()
         }
+        .onChange(of: t9Digits) { _ in
+            candidateFilter = nil
+        }
         .onChange(of: composing) { isComposing in
             if !isComposing, panel == .candidates {
                 panel = nil
             }
         }
         .onChange(of: composition) { _ in
+            candidateFilter = nil
             if candidates.contains(where: {
                 $0.kind == .correction }) {
                 KBDiag.bump("correctionShown")
@@ -655,32 +666,65 @@ struct KeyboardView: View {
 
     private func candidateChip(_ cand: ImeCandidate,
                                first: Bool) -> some View {
-        Button {
-            pickCandidate(cand)
-        } label: {
-            HStack(spacing: 4) {
-                Text(cand.text)
-                if cand.kind == .correction {
-                    Text("改")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(KBColor.accent)
+        VStack(spacing: 0) {
+            // 上方小字：编码，点它按字母筛选候选，
+            // 再点取消；快捷定位同编码候选。
+            if !cand.code.isEmpty,
+               settings.layout != .english {
+                Button {
+                    haptic()
+                    candidateFilter =
+                        candidateFilter == cand.code
+                        ? nil : cand.code
+                } label: {
+                    Text(cand.code)
+                        .font(.system(size: 9,
+                                      weight: .semibold))
+                        .foregroundStyle(
+                            candidateFilter == cand.code
+                            ? Color.white : KBColor.secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .frame(height: 13)
+                        .background(
+                            candidateFilter == cand.code
+                            ? KBColor.accent
+                            : KBColor.keyGray.opacity(0.45),
+                            in: Capsule())
+                        .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
             }
-                .font(.body.weight(first ? .semibold : .regular))
+            Button {
+                pickCandidate(cand)
+            } label: {
+                HStack(spacing: 4) {
+                    Text(cand.text)
+                    if cand.kind == .correction {
+                        Text("改")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(KBColor.accent)
+                    }
+                }
+                .font(.body.weight(
+                    first ? .semibold : .regular))
                 .foregroundStyle(first ? Color.white
                                  : KBColor.text)
                 .lineLimit(1)
                 .padding(.horizontal, 13)
-                .frame(height: 36)
+                .frame(height: 30)
                 .background(
-                    first ? KBColor.accent : KBColor.keyWhite,
-                    in: RoundedRectangle(cornerRadius: 10,
-                                         style: .continuous))
+                    first ? KBColor.accent
+                    : KBColor.keyWhite,
+                    in: RoundedRectangle(
+                        cornerRadius: 10,
+                        style: .continuous))
                 .shadow(color: .black.opacity(0.05),
                         radius: 1, y: 1)
                 .contentShape(Rectangle())
+            }
+            .buttonStyle(KBKeyButtonStyle())
         }
-        .buttonStyle(KBKeyButtonStyle())
         .transition(.scale(scale: 0.85)
             .combined(with: .opacity))
     }
@@ -2270,7 +2314,7 @@ customPhrases, forKey: "yang-kb-phrases")
                     .font(.footnote)
                     .foregroundStyle(KBColor.secondary)
             }
-            Text("YANG 键盘 7.2")
+            Text("YANG 键盘 7.3")
                 .font(.caption2)
                 .foregroundStyle(KBColor.secondary)
             Spacer(minLength: 0)
