@@ -189,9 +189,10 @@ final class VoiceModelStore: ObservableObject {
 
     private init() {
         defaults = UserDefaults(suiteName: Self.appGroup) ?? .standard
+        // 默认推荐 Zipformer 极速：小、快、边说边出字。
         selectedID = VoiceModelID(
             rawValue: defaults.string(forKey: Self.selectedKey) ?? "")
-            ?? .senseVoice
+            ?? .zipformer
         refresh()
     }
 
@@ -289,6 +290,14 @@ final class VoiceModelStore: ObservableObject {
             if case .verifying = state(spec.id) { continue }
             states[spec.id] = quickCheck(spec.id)
                 ? .ready : .notDownloaded
+        }
+        // 已下好的模型自动生效，不用再手动选。
+        if !isReady(selectedID),
+           let ready = VoiceModelSpec.all.first(
+               where: { isReady($0.id) }) {
+            selectedID = ready.id
+            defaults.set(ready.id.rawValue,
+                         forKey: Self.selectedKey)
         }
     }
 

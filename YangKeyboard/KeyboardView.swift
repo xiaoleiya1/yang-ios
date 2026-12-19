@@ -2291,7 +2291,7 @@ customPhrases, forKey: "yang-kb-phrases")
                     .font(.footnote)
                     .foregroundStyle(KBColor.secondary)
             }
-            Text("YANG 键盘 7.1")
+            Text("YANG 键盘 7.2")
                 .font(.caption2)
                 .foregroundStyle(KBColor.secondary)
             Spacer(minLength: 0)
