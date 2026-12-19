@@ -59,7 +59,7 @@ final class KeyboardViewController: UIInputViewController {
             moveCursor: { [weak self] offset in
                 // 空格左右滑移动光标。
                 self?.textDocumentProxy
-                    .adjustTextPositionByCharacterOffset(offset)
+                    .adjustTextPosition(byCharacterOffset: offset)
             },
             consumePendingVoice: { [weak self] in
                 // 主 App yang://voice 录好的待上屏文本：
