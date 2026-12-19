@@ -49,8 +49,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench
-        MARKETING_VERSION: "6.1"
-        CURRENT_PROJECT_VERSION: "601"
+        MARKETING_VERSION: "6.2"
+        CURRENT_PROJECT_VERSION: "602"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
@@ -82,8 +82,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench.widget
-        MARKETING_VERSION: "6.1"
-        CURRENT_PROJECT_VERSION: "601"
+        MARKETING_VERSION: "6.2"
+        CURRENT_PROJECT_VERSION: "602"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
@@ -105,6 +105,8 @@ targets:
         CFBundleDisplayName: YANG键盘
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSMicrophoneUsageDescription: 用于 YANG 键盘的语音输入
+        NSSpeechRecognitionUsageDescription: 用于把 YANG 键盘的语音转成文字
         NSExtension:
           NSExtensionPointIdentifier: com.apple.keyboard-service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
@@ -118,8 +120,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench.keyboard
-        MARKETING_VERSION: "6.1"
-        CURRENT_PROJECT_VERSION: "601"
+        MARKETING_VERSION: "6.2"
+        CURRENT_PROJECT_VERSION: "602"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic

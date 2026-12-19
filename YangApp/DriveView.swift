@@ -965,11 +965,14 @@ struct DriveView: View {
         let query: String
         if trash {
             query = "?trash=1"
-        } else if !search.isEmpty {
+        } else if !search.trimmingCharacters(
+            in: .whitespaces).isEmpty {
+            let text = search.trimmingCharacters(
+                in: .whitespaces)
             var allowed = CharacterSet.urlQueryAllowed
             allowed.remove(charactersIn: "&=+")
-            query = "?q=" + (search.addingPercentEncoding(
-                withAllowedCharacters: allowed) ?? search)
+            query = "?q=" + (text.addingPercentEncoding(
+                withAllowedCharacters: allowed) ?? text)
         } else {
             query = "?parent=" + parent
         }

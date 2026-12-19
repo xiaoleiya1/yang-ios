@@ -106,6 +106,7 @@ struct Provider: AppIntentTimelineProvider {
             string: "https://113.44.75.227/api/push/history")!)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 4
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         URLSession.shared.dataTask(with: request) { data, response, _ in
             var items: [NotifyItem] = []
             var total = 0

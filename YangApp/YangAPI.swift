@@ -96,6 +96,11 @@ enum YangAPI {
                         authorized: Bool = false) -> URLRequest {
         var request = URLRequest(url: url(path))
         request.httpMethod = method
+        // Server state must never come from a local cache,
+        // whichever session a call site happens to use
+        // (the admin API health sweep used URLSession.shared
+        // and could report a cached "正常").
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         let version = Bundle.main
             .infoDictionary?["CFBundleShortVersionString"]
             as? String ?? ""

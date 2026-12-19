@@ -2074,6 +2074,7 @@ struct GlobalSearchView: View {
     @State private var query = ""
     @State private var files: [String] = []
     @State private var searchingFiles = false
+    @State private var fileSearchFailed = false
     @State private var searchTask: Task<Void, Never>?
 
     private var q: String {
@@ -2142,7 +2143,11 @@ struct GlobalSearchView: View {
                                  entry.category,
                                  (entry.note.isEmpty
                                   ? "" : entry.note + " · ")
-                                 + "¥\(Int(entry.amount))",
+                                 + "¥" + (entry.amount
+                                     == entry.amount.rounded()
+                                     ? String(Int(entry.amount))
+                                     : String(format: "%.2f",
+                                              entry.amount)),
                                  onOpenAccounting)
                             })
                         }
@@ -2155,6 +2160,11 @@ struct GlobalSearchView: View {
                                     .foregroundStyle(
                                         YangTheme.secondary)
                             }
+                        } else if fileSearchFailed, !q.isEmpty {
+                            Text("云空间文件搜索失败，检查网络后重试")
+                                .font(.caption)
+                                .foregroundStyle(
+                                    YangTheme.secondary)
                         } else if !files.isEmpty {
                             section("云空间文件", files.map {
                                 ("doc.fill", $0, "",
@@ -2280,6 +2290,7 @@ struct GlobalSearchView: View {
                 Payload.self,
                 "/tools/drive/api/list?q=" + encoded)
             guard !Task.isCancelled else { return }
+            fileSearchFailed = payload == nil
             files = (payload?.items ?? [])
                 .prefix(8).map(\.name)
             searchingFiles = false

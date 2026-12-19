@@ -33,6 +33,7 @@ enum WidgetKey {
         request.setValue("Bearer " + token,
                          forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 5
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         return request
     }
 }
@@ -814,6 +815,7 @@ struct ServerProvider: AppIntentTimelineProvider {
         var request = URLRequest(
             url: URL(string: "https://113.44.75.227/api/capsule")!)
         request.timeoutInterval = 5
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         // online stays nil on fetch failure: a widget that
         // cannot reach the server has not proven it offline.
         var entry = ServerEntry(date: Date(), style: style)
@@ -1210,6 +1212,7 @@ struct AndroidProvider: TimelineProvider {
         var request = URLRequest(
             url: URL(string: "https://113.44.75.227/api/capsule")!)
         request.timeoutInterval = 5
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         if let (data, response) = try? await URLSession.shared.data(
                 for: request),
            (response as? HTTPURLResponse)?.statusCode == 200,

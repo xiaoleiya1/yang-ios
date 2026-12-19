@@ -333,4 +333,66 @@ enum PinyinLexicon {
             $0.hasPrefix(key) && $0 != key && seen.insert($0).inserted
         }.prefix(8).map { $0 }
     }
+
+    /// 九宫格（T9）候选：digits 为 2-9 数字串，按拼音
+    /// 字母的电话键编码匹配词库。顺序：常用词精确 →
+    /// 单字音节精确 → 常用词前缀 → 音节前缀首选字。
+    /// 例：64426 → 你好（nihao）；26 → 啊/安/把…类音节。
+    static func t9Candidates(for digits: String) -> [String] {
+        let key = digits.filter { ("2"..."9").contains($0) }
+        guard !key.isEmpty else { return [] }
+        func encode(_ pinyin: String) -> String {
+            var out = ""
+            for ch in pinyin {
+                switch ch {
+                case "a", "b", "c": out += "2"
+                case "d", "e", "f": out += "3"
+                case "g", "h", "i": out += "4"
+                case "j", "k", "l": out += "5"
+                case "m", "n", "o": out += "6"
+                case "p", "q", "r", "s": out += "7"
+                case "t", "u", "v": out += "8"
+                case "w", "x", "y", "z": out += "9"
+                default: break
+                }
+            }
+            return out
+        }
+        var result: [String] = []
+        func add(_ s: String) {
+            if !result.contains(s) { result.append(s) }
+        }
+        // 常用词精确匹配（整词拼音编码 == 数字串）。
+        for (pinyin, ws) in words.sorted(by: { $0.key < $1.key })
+        where encode(pinyin) == key {
+            for w in ws { add(w) }
+        }
+        // 单字音节精确匹配。
+        for (pinyin, chars) in syllables.sorted(by: { $0.key < $1.key })
+        where encode(pinyin) == key {
+            for c in chars { add(String(c)) }
+            if result.count >= 24 { break }
+        }
+        // 常用词前缀（还没打完的联想）。
+        if key.count >= 3 {
+            for (pinyin, ws) in words.sorted(by: { $0.key < $1.key })
+            where encode(pinyin).hasPrefix(key)
+                && encode(pinyin) != key {
+                for w in ws { add(w) }
+                if result.count >= 24 { break }
+            }
+        }
+        // 音节前缀首选字（打字中途兜底有候选）。
+        if result.count < 12 {
+            for (pinyin, chars) in syllables.sorted(by: { $0.key < $1.key })
+            where encode(pinyin).hasPrefix(key)
+                && encode(pinyin) != key {
+                if let first = chars.first {
+                    add(String(first))
+                }
+                if result.count >= 24 { break }
+            }
+        }
+        return Array(result.prefix(24))
+    }
 }

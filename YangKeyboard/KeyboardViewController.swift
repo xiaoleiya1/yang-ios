@@ -2,8 +2,16 @@ import UIKit
 import SwiftUI
 
 /// YANG 键盘扩展入口（NSExtensionPrincipalClass）。
-/// 职责：宿主 SwiftUI 界面、键盘高度约束、把插入/删除/
-/// 切键盘/深链动作桥给视图、跟随宿主 App 的键盘外观。
+///
+/// 6.2 输入修复：
+/// - rootView 只建一次。旧版每次 viewWillAppear 都
+///   换新 KeyboardView，@State 组字/面板/@StateObject
+///   语音全被重置；完全访问/回车文案改为闭包现读。
+/// - hosting 关掉安全区内缩（safeAreaRegions = []）：
+///   键盘扩展里 hosting 默认吃 home indicator 安全区，
+///   固定高度下底行被顶出可点区域，看得见点不着。
+/// - 背景用实色浅灰（与键盘底一致），不再 clear：
+///   透明区域在扩展里可能不接点击。
 final class KeyboardViewController: UIInputViewController {
 
     private let settings = KBSettings()
@@ -12,7 +20,13 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .clear
+        view.backgroundColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 28 / 255, green: 28 / 255,
+                          blue: 30 / 255, alpha: 1)
+                : UIColor(red: 233 / 255, green: 235 / 255,
+                          blue: 239 / 255, alpha: 1)
+        }
 
         let actions = KBActions(
             insert: { [weak self] text in
@@ -24,20 +38,33 @@ final class KeyboardViewController: UIInputViewController {
             nextKeyboard: { [weak self] in
                 self?.advanceToNextInputMode()
             },
+            dismissKeyboard: { [weak self] in
+                self?.dismissKeyboard()
+            },
             openURL: { [weak self] urlString in
                 self?.openHostApp(urlString)
             },
             setHeight: { [weak self] height in
                 self?.applyHeight(CGFloat(height))
             },
-            hasFullAccess: hasFullAccess,
-            needsSwitchKey: needsInputModeSwitchKey,
-            returnLabel: returnKeyLabel)
+            fullAccess: { [weak self] in
+                self?.hasFullAccess ?? false
+            },
+            switchKey: { [weak self] in
+                self?.needsInputModeSwitchKey ?? true
+            },
+            returnText: { [weak self] in
+                self?.returnKeyLabel ?? "换行"
+            })
 
         let host = UIHostingController(
             rootView: KeyboardView(settings: settings,
                                    actions: actions))
         host.view.backgroundColor = .clear
+        if #available(iOS 16.4, *) {
+            host.safeAreaRegions = []
+        }
+        host.additionalSafeAreaInsets = .zero
         addChild(host)
         host.view.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(host.view)
@@ -54,8 +81,6 @@ final class KeyboardViewController: UIInputViewController {
         host.didMove(toParent: self)
         hosting = host
 
-        // 高度约束：优先级低于系统约束但足够高，
-        // 保证设置面板的高度调节真正生效。
         let constraint = view.heightAnchor.constraint(
             equalToConstant: CGFloat(settings.height))
         constraint.priority = UILayoutPriority(999)
@@ -67,39 +92,11 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillAppear(animated)
         applyHeight(CGFloat(settings.height))
         refreshAppearance()
-        refreshActions()
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         refreshAppearance()
-    }
-
-    /// 完全访问/切键盘键/回车文案每次出现时刷新
-    /// （用户可能刚在系统设置里改了完全访问）。
-    private func refreshActions() {
-        guard let hosting else { return }
-        hosting.rootView = KeyboardView(
-            settings: settings,
-            actions: KBActions(
-                insert: { [weak self] text in
-                    self?.textDocumentProxy.insertText(text)
-                },
-                deleteBackward: { [weak self] in
-                    self?.textDocumentProxy.deleteBackward()
-                },
-                nextKeyboard: { [weak self] in
-                    self?.advanceToNextInputMode()
-                },
-                openURL: { [weak self] urlString in
-                    self?.openHostApp(urlString)
-                },
-                setHeight: { [weak self] height in
-                    self?.applyHeight(CGFloat(height))
-                },
-                hasFullAccess: hasFullAccess,
-                needsSwitchKey: needsInputModeSwitchKey,
-                returnLabel: returnKeyLabel))
     }
 
     private var returnKeyLabel: String {
@@ -123,8 +120,6 @@ final class KeyboardViewController: UIInputViewController {
         view.setNeedsLayout()
     }
 
-    /// 跟随宿主输入框的键盘外观（深/浅），
-    /// YangTheme 的动态色据此切换。
     private func refreshAppearance() {
         switch textDocumentProxy.keyboardAppearance {
         case .dark:

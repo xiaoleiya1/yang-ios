@@ -39,6 +39,10 @@ struct KeyboardGuideView: View {
             refreshVoiceStatus()
             voiceModels.refresh()
         }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.didBecomeActiveNotification)) { _ in
+            refreshVoiceStatus()
+        }
     }
 
     private var stepsCard: some View {
@@ -49,7 +53,7 @@ struct KeyboardGuideView: View {
                 stepRow(2, "点「添加新键盘…」，在第三方键盘里选「YANG键盘」")
                 stepRow(3, "回到键盘列表点「YANG键盘」，打开「允许完全访问」")
                 stepRow(4, "任意输入框长按地球键，切换到 YANG 键盘")
-                Text("完全访问用来读剪贴板、震动反馈和语音输入；内容只存在本机，不上传。不开也能打字，只是这三样不可用。")
+                Text("完全访问用来读剪贴板、震动反馈和语音输入；内容只存在本机，不上传。不开也能正常打字（九宫格/26键/英文都不需要），只是这三样不可用。")
                     .font(.footnote)
                     .foregroundStyle(YangTheme.secondary)
                 Button {
@@ -91,7 +95,7 @@ struct KeyboardGuideView: View {
         VStack(alignment: .leading, spacing: 8) {
             YangSectionTitle("语音输入")
             VStack(alignment: .leading, spacing: 12) {
-                Text("键盘里的语音需要 YANG 先拿到麦克风和语音识别授权，在这里一次授完。也可以切回系统键盘用系统听写（麦克风键）。")
+                Text("键盘里的语音需要 YANG 先拿到麦克风和语音识别授权，在这里一次授完。键盘里长按空格键录音、松手自动上屏，也可以点工具栏麦克风。离线模型推理引擎未接入前走系统语音识别。")
                     .font(.footnote)
                     .foregroundStyle(YangTheme.secondary)
                 if !voiceStatus.isEmpty {
@@ -287,7 +291,7 @@ struct KeyboardGuideView: View {
                                 in: RoundedRectangle(
                                     cornerRadius: YangLayout.radiusRow,
                                     style: .continuous))
-                Text("工具栏最左边一排可直接跳 YANG 主页、远程、网盘、荣耀、记账。")
+                Text("默认九宫格：按数字键组拼音，点候选或空格上屏，重输清组合串。左上角展开功能面板，可切 26 键/英文、定制工具栏；长按空格语音输入。")
                     .font(.footnote)
                     .foregroundStyle(YangTheme.secondary)
             }
@@ -299,7 +303,8 @@ struct KeyboardGuideView: View {
         VStack(alignment: .leading, spacing: 8) {
             YangSectionTitle("键盘里有什么")
             VStack(alignment: .leading, spacing: 10) {
-                featureRow("keyboard", "拼音候选、英文、数字符号")
+                featureRow("grid", "默认九宫格，可切 26 键拼音/英文，数字符号齐全")
+                featureRow("chevron.up.circle", "左上展开功能面板，工具栏可定制增减")
                 featureRow("face.smiling", "表情面板")
                 featureRow("doc.on.clipboard",
                            "剪贴板历史（需完全访问）")
@@ -308,7 +313,7 @@ struct KeyboardGuideView: View {
                 featureRow("pencil.and.scribble",
                            "手写找字：写一写按笔画数找，或敲拼音查")
                 featureRow("mic.fill",
-                           "语音输入：离线模型按需下载，未下载用系统语音")
+                           "语音输入：长按空格录音松手上屏；离线模型按需下载，引擎未接入前用系统语音")
                 featureRow("slider.horizontal.3",
                            "键盘高度、单手靠左/靠右、悬浮样式")
             }

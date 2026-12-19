@@ -119,8 +119,10 @@ final class FirstStatusStore: ObservableObject {
             do {
                 var path = "/api/agent/status?limit=1&wait=15"
                 if !signature.isEmpty {
-                    path += "&since=" + signature.addingPercentEncoding(
-                        withAllowedCharacters: .urlQueryAllowed)!
+                    path += "&since=" + (signature
+                        .addingPercentEncoding(
+                            withAllowedCharacters:
+                                .urlQueryAllowed) ?? "")
                 }
                 let status = try await YangAPI.decode(
                     Status.self, path, authorized: true)

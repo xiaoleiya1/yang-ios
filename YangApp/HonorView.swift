@@ -2277,7 +2277,9 @@ struct HonorView: View {
             do {
                 // Upsert dedupes by category+title; delete the
                 // old row first so title/category edits move.
-                if entries.contains(where: { $0.id == item.id }) {
+                if db?.item(id: item.id) != nil
+                    || entries.contains(
+                        where: { $0.id == item.id }) {
                     _ = try await YangAPI.data(YangAPI.request(
                         "/api/honor/catalog/delete",
                         method: "POST",

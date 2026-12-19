@@ -112,6 +112,21 @@ final class LedgerStore: ObservableObject {
     func delete(_ entry: LedgerEntry) async {
         data.entries.removeAll { $0.id == entry.id }
         cache()
+        // Offline-added entries sit in the pending queue;
+        // deleting one must drop it there too, or the next
+        // flush re-adds it on the server and it resurrects.
+        var pending = UserDefaults.standard.array(
+            forKey: pendingKey) as? [[String: Any]] ?? []
+        let before = pending.count
+        pending.removeAll {
+            ($0["id"] as? String) == entry.id
+        }
+        if pending.count != before {
+            UserDefaults.standard.set(pending,
+                                      forKey: pendingKey)
+            message = "已删除"
+            return
+        }
         do {
             _ = try await YangAPI.json("/api/accounting/delete",
                                        method: "POST",

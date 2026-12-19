@@ -356,7 +356,10 @@ final class VoiceModelStore: ObservableObject {
                     throw VoiceModelError.badFile(
                         "\(file.name) 大小与官方不一致，已丢弃，请重试")
                 }
-                let hash = try Self.sha256(of: part)
+                let hash = try await Task.detached(
+                    priority: .utility) {
+                    try Self.sha256(of: part)
+                }.value
                 if let expected = file.sha256, hash != expected {
                     throw VoiceModelError.badFile(
                         "\(file.name) 校验失败（SHA-256 不符），已丢弃，请重试")
@@ -420,9 +423,12 @@ final class VoiceModelStore: ObservableObject {
     /// 重新哈希全部文件，与官方值/清单比对。
     func verify(_ id: VoiceModelID) {
         if case .downloading = state(id) { return }
+        if case .verifying = state(id) { return }
         states[id] = .verifying
         message = "正在校验\(VoiceModelSpec.spec(id).title)…"
-        Task { [weak self] in
+        // Detached: hashing up to 230MB on the main actor
+        // froze the whole page until it finished.
+        Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             let result = self.fullVerify(id)
             await MainActor.run {

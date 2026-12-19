@@ -176,7 +176,7 @@ struct SettingsView: View {
                     SettingsRowIcon(symbol: "keyboard.fill")
                     VStack(alignment: .leading, spacing: 2) {
                         Text("YANG 键盘")
-                        Text("拼音 · 剪贴板 · 常用语 · 离线语音模型")
+                        Text("九宫格/26键 · 长按空格语音 · 定制工具栏")
                             .font(.caption)
                             .foregroundStyle(YangTheme.secondary)
                     }
@@ -468,7 +468,10 @@ struct SettingsView: View {
             completion?(nil)
             return
         }
-        URLSession.shared.dataTask(with: endpoint) { data, response, _ in
+        var request = URLRequest(url: endpoint)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 10
+        URLSession.shared.dataTask(with: request) { data, response, _ in
             guard let data,
                   (response as? HTTPURLResponse)?.statusCode == 200,
                   let info = try? JSONSerialization.jsonObject(with: data)
@@ -483,9 +486,10 @@ struct SettingsView: View {
             let newer = version.compare(current, options: .numeric)
                 == .orderedDescending
             DispatchQueue.main.async {
-                if newer {
-                    availableUpdate = (version: version, url: url)
-                }
+                // Clear a stale red dot too (already updated
+                // via the download page since last check).
+                availableUpdate = newer
+                    ? (version: version, url: url) : nil
                 completion?(newer)
             }
         }.resume()
@@ -514,7 +518,10 @@ struct SettingsView: View {
         }
         downloadingUpdate = true
         updateStatus = "发现新版本 \(update.version)，正在下载…"
-        URLSession.shared.downloadTask(with: update.url) {
+        var downloadRequest = URLRequest(url: update.url)
+        downloadRequest.cachePolicy =
+            .reloadIgnoringLocalCacheData
+        URLSession.shared.downloadTask(with: downloadRequest) {
             file, response, _ in
             // Without the status check an error page would be
             // saved and shared as if it were the IPA.
