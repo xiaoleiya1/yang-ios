@@ -1525,4 +1525,148 @@ extension ImeEngine {
         }
         return out
     }()
+    // MARK: 五笔 / 双拼
+
+    /// 五笔候选：常用字词编码前缀匹配，精确优先。
+    func wubiCandidates(for rawInput: String) -> ImeResult {
+        let input = rawInput.lowercased()
+            .filter { $0.isLetter }
+        guard !input.isEmpty else { return ImeResult() }
+        var out: [ImeCandidate] = []
+        var seen = Set<String>()
+        let matches = Self.wubiTable
+            .filter { $0.0.hasPrefix(input) }
+            .sorted {
+                ($0.0 == input ? 0 : 1, $0.0.count, $0.1)
+                    < ($1.0 == input ? 0 : 1, $1.0.count, $1.1)
+            }
+        for (code, text) in matches.prefix(30)
+        where seen.insert(text).inserted {
+            out.append(ImeCandidate(
+                text: text,
+                consumed: min(input.count, code.count),
+                code: code, kind: .word,
+                score: code == input ? 500 : 300))
+        }
+        if out.isEmpty {
+            out.append(ImeCandidate(
+                text: input, consumed: input.count,
+                code: input, kind: .raw, score: 0))
+        }
+        return ImeResult(candidates: out, segmented: input)
+    }
+
+    /// 小鹤双拼：两键一音节转全拼后走拼音引擎，
+    /// consumed 按比例折回双拼键数。
+    func shuangpinCandidates(for rawInput: String)
+        -> ImeResult {
+        let input = rawInput.lowercased()
+            .filter { $0.isLetter }
+        guard !input.isEmpty else { return ImeResult() }
+        let pinyin = Self.shuangpinToPinyin(input)
+        guard !pinyin.isEmpty else {
+            return ImeResult(candidates: [ImeCandidate(
+                text: input, consumed: input.count,
+                code: input, kind: .raw, score: 0)],
+                segmented: input)
+        }
+        var result = pinyinCandidates(for: pinyin)
+        result.candidates = result.candidates.map { cand in
+            var c = cand
+            c.consumed = cand.consumed >= pinyin.count
+                ? input.count
+                : max(1, min(input.count,
+                             cand.consumed * input.count
+                                 / max(pinyin.count, 1)))
+            return c
+        }
+        result.segmented = input
+        return result
+    }
+
+    private static func shuangpinToPinyin(_ input: String)
+        -> String {
+        // 小鹤双拼韵母表（声母键即本身，zh/ch/sh=v/i/u）。
+        let finals: [Character: String] = [
+            "q": "iu", "w": "ei", "e": "e", "r": "uan",
+            "t": "ue", "y": "un", "u": "u", "i": "i",
+            "o": "uo", "p": "ie", "a": "a", "s": "ong",
+            "d": "ai", "f": "en", "g": "eng", "h": "ang",
+            "j": "an", "k": "ao", "l": "ing", "z": "ou",
+            "x": "ia", "c": "in", "v": "ui", "b": "in",
+            "n": "iao", "m": "ian",
+        ]
+        let initials: [Character: String] = [
+            "v": "zh", "i": "ch", "u": "sh",
+        ]
+        let chars = Array(input)
+        var out = ""
+        var i = 0
+        while i < chars.count {
+            if i + 1 < chars.count {
+                let initial = initials[chars[i]]
+                    ?? String(chars[i])
+                if let final = finals[chars[i + 1]] {
+                    out += initial + final
+                    i += 2
+                    continue
+                }
+            }
+            out.append(chars[i])
+            i += 1
+        }
+        return out
+    }
+
+    /// 五笔常用字词（86 版一级/二级简码为主）。
+    static let wubiTable: [(String, String)] = [
+        ("r", "的"), ("g", "一"), ("j", "是"), ("i", "不"),
+        ("b", "了"), ("w", "人"), ("q", "我"), ("d", "在"),
+        ("e", "有"), ("wb", "他"), ("p", "这"), ("wh", "个"),
+        ("h", "上"), ("wu", "们"), ("go", "来"), ("gc", "到"),
+        ("jf", "时"), ("dd", "大"), ("f", "地"), ("o", "为"),
+        ("bb", "子"), ("k", "中"), ("wq", "你"), ("yu", "说"),
+        ("tg", "生"), ("l", "国"), ("rh", "年"), ("ud", "着"),
+        ("yi", "就"), ("vp", "那"), ("t", "和"), ("s", "要"),
+        ("v", "她"), ("bm", "出"), ("bn", "也"), ("tj", "得"),
+        ("jfd", "里"), ("rg", "后"), ("th", "自"), ("c", "以"),
+        ("wfc", "会"), ("pe", "家"), ("sk", "可"), ("gh", "下"),
+        ("dm", "而"), ("fp", "过"), ("gd", "天"), ("fc", "去"),
+        ("ce", "能"), ("cf", "对"), ("ih", "小"), ("qq", "多"),
+        ("qd", "然"), ("gf", "于"), ("n", "心"), ("ip", "学"),
+        ("tc", "么"), ("pp", "之"), ("ft", "都"), ("vb", "好"),
+        ("rhf", "看"), ("fh", "起"), ("vck", "发"), ("iv", "当"),
+        ("im", "没"), ("dn", "成"), ("kw", "只"), ("vk", "如"),
+        ("gk", "事"), ("rc", "把"), ("gip", "还"), ("et", "用"),
+        ("tx", "第"), ("su", "样"), ("ut", "道"), ("shn", "想"),
+        ("wt", "作"), ("tkh", "种"), ("ga", "开"), ("ug", "美"),
+        ("ukn", "总"), ("ww", "从"), ("fq", "无"), ("nge", "情"),
+        ("nng", "己"), ("dmjd", "面"), ("jb", "最"), ("vv", "女"),
+        ("wj", "但"), ("gm", "现"), ("ue", "前"), ("hxf", "些"),
+        ("rn", "所"), ("m", "同"), ("jj", "日"), ("rt", "手"),
+        ("ccc", "又"), ("tf", "行"), ("ujn", "意"), ("fcl", "动"),
+        ("yy", "方"), ("ad", "期"), ("px", "它"), ("udi", "头"),
+        ("x", "经"), ("ta", "长"), ("qt", "儿"), ("lk", "回"),
+        ("wug", "位"), ("wv", "分"), ("ep", "爱"), ("ftx", "老"),
+        ("ld", "因"), ("tve", "很"), ("xw", "给"), ("qk", "名"),
+        ("if", "法"), ("uj", "间"), ("dw", "斯"), ("td", "知"),
+        ("an", "世"), ("wtf", "什"), ("gmw", "两"), ("uq", "次"),
+        ("wgk", "使"), ("tm", "身"), ("ftj", "者"), ("pu", "被"),
+        ("ym", "高"), ("nnn", "已"), ("us", "亲"), ("adw", "其"),
+        ("fj", "进"), ("hx", "此"), ("ytd", "话"), ("ipk", "常"),
+        ("gn", "与"), ("itd", "活"), ("ghd", "正"), ("dgk", "感"),
+        ("mq", "见"), ("je", "明"), ("ukd", "问"), ("lt", "力"),
+        ("gj", "理"), ("hk", "点"), ("pg", "定"), ("fgh", "十"),
+        ("kl", "中国"), ("wqu", "我们"), ("wqvb", "你好"),
+        ("ytm", "谢"), ("eedc", "朋友"), ("jney", "电脑"),
+        ("jfuj", "时间"), ("wygd", "今天"), ("jegd", "明天"),
+        ("jtgd", "昨天"), ("aawt", "工作"), ("ipnu", "学习"),
+        ("ipsu", "学校"), ("ftjg", "老师"), ("iptg", "学生"),
+        ("rtsm", "手机"), ("aps", "荣"), ("yqo", "耀"),
+        ("lgy", "国补"), ("qev", "多少钱"), ("xkw", "强"),
+        ("uk", "部"), ("bh", "耻"), ("sm", "机"), ("jn", "电"),
+        ("ey", "脑"), ("su", "样"), ("tr", "我"), ("ww", "从"),
+    ]
+
+
 }
