@@ -107,13 +107,21 @@ final class ImeEngine {
             }
             dict[code] = list
         }
-        for (code, texts) in PinyinLexicon.words {
-            for (i, t) in texts.enumerated() {
-                add(code: code, text: t, freq: 70 - i * 6)
+        // 7.6 两端共用词表：全拼=词@词频，按词频
+        // 降序；同码多词词频高者靠前（微信习惯：
+        // 常用词第一、生僻词沉底）。
+        for chunk in PinyinLexicon.bigWords {
+            for token in chunk.split(separator: " ") {
+                guard let eq = token.firstIndex(of: "="),
+                      let at = token.lastIndex(of: "@")
+                else { continue }
+                let code = String(token[..<eq])
+                let text = String(
+                    token[token.index(after: eq)..<at])
+                let freq = Int(
+                    token[token.index(after: at)...]) ?? 50
+                add(code: code, text: text, freq: freq)
             }
-        }
-        for entry in Self.extraWords {
-            add(code: entry.0, text: entry.1, freq: 62)
         }
         for code in dict.keys {
             dict[code]?.sort { $0.freq > $1.freq }
@@ -167,6 +175,23 @@ final class ImeEngine {
 
     private lazy var sortedT9Codes: [String] =
         t9WordIndex.keys.sorted()
+
+    /// T9 简拼：首字母数字签名 → 词（94→中国、
+    /// 66→你们，与安卓 INITIALS_SIG 同规则）。
+    private lazy var t9InitialsIndex:
+        [String: [(code: String, text: String, freq: Int)]] = {
+        var index: [String: [(String, String, Int)]] = [:]
+        for (initials, items) in initialsIndex {
+            let digits = Self.t9Encode(initials)
+            for item in items {
+                index[digits, default: []].append(item)
+            }
+        }
+        for key in index.keys {
+            index[key]?.sort { $0.2 > $1.2 }
+        }
+        return index
+    }()
 
     private lazy var t9SyllableIndex: [String: [String]] = {
         var index: [String: [String]] = [:]
@@ -696,10 +721,15 @@ final class ImeEngine {
             if let entries = wordDict[sub] {
                 for e in entries.prefix(4) {
                     // 整串打完的词最高；分段词次之。
-                    // 短输入时联想（我们）不得抢首选（我）。
+                    // 单音节码的词（xian→西安）沉到单字
+                    // 后，先/线靠前（微信习惯）。
+                    let syllableWord = syllables[sub] != nil
+                        && e.text.count > 1
                     add(e.text, consumed: j, code: sub,
                         kind: .word,
-                        score: j == n
+                        score: syllableWord
+                            ? 635 + Double(e.freq) * 0.2
+                            : j == n
                             ? 720 + Double(e.freq)
                             : 520 + Double(j) * 8
                                 + Double(e.freq) * 0.5)
@@ -731,9 +761,12 @@ final class ImeEngine {
                                     prefix: input)
             where code != input {
                 let extra = code.count - n
-                let base: Double = extra <= 2
+                // 已打完音节/词（xie/ni/wo）时联想沉底，
+                // 单字/整词首选不被鞋子/你去抢（微信习惯）。
+                let base: Double = exactDone
+                    ? 585 - Double(extra) * 15
+                    : extra <= 2
                     ? 640 - Double(extra) * 20
-                    : exactDone ? 450 - Double(extra) * 8
                     : 610 - Double(extra) * 10
                 for e in (wordDict[code] ?? []).prefix(2) {
                     add(e.text, consumed: n, code: code,
@@ -744,11 +777,18 @@ final class ImeEngine {
         }
 
         // 4) 简拼（nh→你好、rysj→荣耀手机）+ 简拼联想。
+        // 输入本身像拼音音节/未打完音节（zh/da）时
+        // 简拼沉底，这/中/大等单字靠前（微信习惯）。
         if n >= 2 {
+            let pinyinLike = syllables[input] != nil
+                || syllables.keys.contains {
+                    $0.hasPrefix(input) && $0 != input
+                }
+            let iniBase: Double = pinyinLike ? 565 : 615
             for item in (initialsIndex[input] ?? []).prefix(6) {
                 add(item.text, consumed: n, code: item.code,
                     kind: .initials,
-                    score: 615 + Double(item.freq) * 0.3)
+                    score: iniBase + Double(item.freq) * 0.3)
             }
             if initialsIndex[input] == nil {
                 for key in prefixRange(sortedInitials,
@@ -814,7 +854,11 @@ final class ImeEngine {
         // 关开关后完全不生成。纠错里的近音替换
         // 同样受此开关控制，邻键/漏多字母纠错常开。
         var withFuzzy = base
-        if Self.fuzzyEnabled {
+        // 已精确命中高频词（nihao→你好）时不再出
+        // 模糊候选，避免里好类噪声污染候选栏。
+        let exactHighFreq = (wordDict[input] ?? [])
+            .contains { $0.freq >= 88 }
+        if Self.fuzzyEnabled, !exactHighFreq {
             let existing = Set(base.map(\.text))
             var fuzzy: [ImeCandidate] = []
             for variant in fuzzyVariants(of: input)
@@ -853,13 +897,24 @@ final class ImeEngine {
                 withFuzzy = finalize(base + fuzzy)
             }
         }
+        // 模糊候选里的常用词（zongguo 的中国）仍可
+        // 被纠错置首，不因已出现就排除。
         let corrections = correctionCandidates(
-            for: input, existing: Set(withFuzzy.map(\.text)))
+            for: input,
+            existing: Set(withFuzzy
+                .filter { $0.kind != .correction }
+                .map(\.text)))
         var merged = withFuzzy
         if !corrections.isEmpty {
-            // 纠正候选紧随首选，不喧宾夺主。
+            // 纠正出常用词（zongguo→中国）时置首；
+            // 否则紧随首选，不喧宾夺主。
+            let at = corrections.first.map {
+                Self.commonWords.contains($0.text)
+            } == true ? 0 : min(1, merged.count)
+            let corrTexts = Set(corrections.map(\.text))
+            merged.removeAll { corrTexts.contains($0.text) }
             merged.insert(contentsOf: corrections,
-                          at: min(1, merged.count))
+                          at: min(at, merged.count))
         }
         return ImeResult(
             candidates: Array(merged.prefix(40)),
@@ -1115,13 +1170,37 @@ final class ImeEngine {
             }
         }
 
-        // 4) 九宫格英文快捷：65→OK 靠前。
+        // 4) T9 简拼（94→中国、66→你们、64→你好）
+        // 与单数字常用字（9→我，与安卓一致）。
+        if n >= 2 {
+            for item in (t9InitialsIndex[digits] ?? [])
+                .filter({ $0.freq >= 75 }).prefix(6) {
+                add(item.text, consumed: n, code: item.code,
+                    kind: .initials,
+                    score: 655 + Double(item.freq) * 0.35)
+            }
+        }
+        if n == 1 {
+            // 9 键首选我（wxyz），其余键给最常用字。
+            let first: [Character: Character] = [
+                "2": "啊", "3": "的", "4": "个",
+                "5": "了", "6": "你", "7": "是",
+                "8": "他", "9": "我",
+            ]
+            if let ch = first[chars[0]] {
+                add(String(ch), consumed: 1,
+                    code: String(chars[0]), kind: .char,
+                    score: 680)
+            }
+        }
+
+        // 5) 九宫格英文快捷：65→OK 靠前。
         if digits == "65" {
             add("OK", consumed: 2, code: "ok",
                 kind: .english, score: 695)
         }
 
-        // 5) 兜底数字串本身。
+        // 6) 兜底数字串本身。
         add(digits, consumed: n, code: digits,
             kind: .raw, score: -100)
 
@@ -1581,35 +1660,233 @@ final class ImeEngine {
         "算一下": ["到手价", "优惠后多少"],
         "发我": ["一下", "定位", "报价"],
         "加我": ["微信"], "加您": ["微信"],
+        "我想买": ["手机", "荣耀手机", "个手机壳"],
+        "买手机": ["多少钱", "有优惠吗", "推荐一下"],
+        "这款手机": ["多少钱", "有现货吗", "续航怎么样"],
+        "荣耀手机": ["多少钱", "有优惠吗", "推荐一下"],
+        "今天晚上": ["一起吃饭", "早点休息", "见"],
+        "明天早上": ["见", "一起出发", "叫我"],
+        "下班了": ["回家", "一起吃饭", "吗"],
+        "到家了": ["跟我说一声", "休息一下"],
+        "吃饭了": ["吗", "没有", "一起"],
+        "睡了吗": ["晚安", "早点休息"],
+        "在干嘛": ["呢", "忙吗", "吃饭了吗"],
+        "有空吗": ["一起吃饭", "帮个忙", "聊聊"],
+        "方便吗": ["接电话", "聊一下", "发我一下"],
+        "帮我": ["看一下", "查一下库存", "算一下到手价", "拿一下"],
+        "给我": ["发一下", "看一下", "拿一下"],
+        "发给我": ["一下", "看看", "定位"],
+        "等我": ["一下", "一会儿", "马上到"],
+        "等一下": ["马上好", "我查一下", "就来"],
+        "马上就": ["到", "好", "来"],
+        "快到了": ["等我一下", "楼下见"],
+        "楼下": ["见", "等你", "超市"],
+        "楼上": ["见", "等你", "办公室"],
+        "店里": ["有现货", "见", "等你"],
+        "店里见": ["等你", "马上到"],
+        "国补后": ["多少钱", "到手价多少", "很划算"],
+        "优惠后": ["多少钱", "到手价", "很划算"],
+        "分期的话": ["免息吗", "一个月多少钱", "首付多少"],
+        "以旧换新的话": ["能抵多少", "怎么操作"],
+        "旧手机": ["能抵多少", "回收多少钱", "还能用"],
+        "新款": ["到了吗", "多少钱", "有现货吗"],
+        "新机": ["到了", "激活了", "好用吗"],
+        "真机": ["看一下", "体验一下", "摸一下"],
+        "样机": ["体验一下", "看一下", "有优惠吗"],
+        "库存还有": ["吗", "多少", "不多"],
+        "还有货": ["吗", "今天能拿", "不多"],
+        "没货了": ["要等几天", "补货中", "预订一下"],
+        "补货": ["中", "到了通知我", "要几天"],
+        "预订": ["一下", "了", "多久到"],
+        "预约": ["一下", "明天", "到店"],
+        "到店": ["看一下", "体验", "自提"],
+        "自提": ["可以吗", "今天", "店里"],
+        "送货": ["上门", "到家", "今天"],
+        "安装": ["一下", "好了", "师傅"],
+        "调试": ["一下", "好了", "师傅"],
+        "贴膜": ["多少钱", "贴一下", "钢化膜"],
+        "手机壳": ["有吗", "多少钱", "推荐一下"],
+        "充电器": ["多少钱", "原装的吗", "快充的吗"],
+        "数据线": ["多少钱", "原装的吗", "快充的吗"],
+        "耳机": ["多少钱", "降噪的吗", "推荐一下"],
+        "手表": ["多少钱", "有现货吗", "推荐一下"],
+        "平板": ["多少钱", "有现货吗", "推荐一下"],
+        "电脑": ["多少钱", "有现货吗", "推荐一下"],
+        "配置参数": ["发我一下", "看一下", "怎么样"],
+        "参数": ["发我一下", "看一下", "怎么样"],
+        "颜色": ["有哪几种", "推荐一下", "好看"],
+        "内存": ["多大", "够用", "版本"],
+        "存储": ["多大", "够用", "版本"],
+        "电池": ["多大", "续航怎么样", "能换吗"],
+        "续航": ["怎么样", "很强", "够用"],
+        "拍照": ["效果怎么样", "很清晰", "好看"],
+        "屏幕": ["多大", "很护眼", "清晰"],
+        "快充": ["多少瓦", "很快", "有吗"],
+        "无线充": ["有吗", "很快", "方便"],
+        "防水": ["吗", "等级", "防尘"],
+        "保修": ["多久", "期", "政策"],
+        "售后": ["怎么样", "服务", "网点"],
+        "维修": ["多少钱", "多久", "网点"],
+        "换屏": ["多少钱", "多久", "原装的吗"],
+        "换电池": ["多少钱", "多久", "原装的吗"],
+        "碎屏险": ["多少钱", "有必要吗", "保多久"],
+        "延保": ["多少钱", "有必要吗", "保多久"],
+        "发票": ["开一下", "发我一下", "电子的"],
+        "收据": ["开一下", "发我一下"],
+        "合同": ["签一下", "看一下", "发我一下"],
+        "身份证": ["带了吗", "需要", "拍照"],
+        "云闪付": ["有吗", "下载一下", "绑卡"],
+        "花呗": ["分期", "免息吗", "额度"],
+        "免息": ["分期", "吗", "几期"],
+        "首付": ["多少", "很低", "免首付吗"],
+        "月供": ["多少", "一个月", "压力大吗"],
+        "回收": ["多少钱", "估价", "旧手机"],
+        "估价": ["一下", "多少", "旧手机"],
+        "原装": ["的吗", "正品", "配件"],
+        "正品": ["保证", "原装", "放心"],
+        "全新": ["未拆封", "正品", "现货"],
+        "二手": ["的吗", "几成新", "便宜"],
+        "九五新": ["的吗", "便宜", "划算"],
+        "成色": ["怎么样", "很好", "几成新"],
+        "划算": ["吗", "很划算", "值得买"],
+        "值得": ["买吗", "入手", "推荐"],
+        "推荐": ["一下", "哪款", "性价比高的"],
+        "性价比": ["高", "怎么样", "推荐"],
+        "旗舰": ["机", "款", "配置"],
+        "新款到了": ["通知我", "看一下", "多少钱"],
+        "活动": ["什么时候结束", "力度大吗", "价"],
+        "促销": ["活动", "价", "什么时候结束"],
+        "赠品": ["有什么", "送什么", "礼包"],
+        "礼包": ["有什么", "送什么", "大礼包"],
+        "抽奖": ["中了吗", "活动", "砸金蛋"],
+        "砸金蛋": ["中了吗", "活动", "试试"],
+        "团购": ["价", "活动", "便宜"],
+        "秒杀": ["价", "活动", "抢到了吗"],
+        "拼单": ["吗", "一起", "便宜"],
+        "直播": ["间", "带货", "优惠"],
+        "直播间": ["优惠", "下单", "多少钱"],
+        "下单": ["了", "吧", "链接"],
+        "链接": ["发我一下", "下单", "看看"],
+        "二维码": ["发我一下", "扫一下", "收款"],
+        "扫码": ["支付", "付款", "加微信"],
+        "付款码": ["出示一下", "扫一下"],
+        "收款码": ["发我一下", "扫一下"],
+        "转账": ["给你", "收到了吗", "记录"],
+        "红包": ["发了", "收到了", "谢谢"],
+        "退款": ["到账了吗", "多久", "申请"],
+        "退货": ["申请", "多久", "运费"],
+        "换货": ["申请", "多久", "有现货吗"],
+        "快递": ["到了吗", "单号", "发了吗"],
+        "包裹": ["到了吗", "签收了", "放哪了"],
+        "外卖": ["到了吗", "点了吗", "吃什么"],
+        "吃什么": ["好", "呢", "随便"],
+        "随便": ["吃点", "吧", "你定"],
+        "你定": ["吧", "吃什么", "去哪"],
+        "去哪": ["吃", "玩", "逛"],
+        "去哪玩": ["呢", "周末", "一起"],
+        "周末": ["去哪玩", "休息", "加班吗"],
+        "放假": ["了", "去哪玩", "休息"],
+        "假期": ["去哪玩", "休息", "安排"],
+        "旅游": ["去哪", "攻略", "一起"],
+        "出差": ["去哪", "几天", "注意安全"],
+        "开会": ["了", "几点", "在哪"],
+        "培训": ["了", "几天", "在哪"],
+        "考试": ["了", "加油", "难吗"],
+        "面试": ["了", "加油", "怎么样"],
+        "入职": ["了", "恭喜", "哪家公司"],
+        "离职": ["了", "去哪", "手续"],
+        "辞职": ["了", "去哪", "手续"],
+        "跳槽": ["了", "去哪", "涨薪了吗"],
+        "升职": ["了", "恭喜", "加薪了吗"],
+        "加薪": ["了", "恭喜", "多少"],
+        "发工资": ["了", "吗", "多少"],
+        "工资": ["发了吗", "多少", "到账了吗"],
+        "奖金": ["发了吗", "多少", "到账了吗"],
+        "提成": ["多少", "发了吗", "到账了吗"],
+        "业绩": ["怎么样", "达标了吗", "多少"],
+        "目标": ["达成了吗", "多少", "加油"],
+        "达标": ["了吗", "恭喜", "加油"],
+        "加油": ["呀", "努力", "坚持"],
+        "努力": ["工作", "学习", "赚钱"],
+        "坚持": ["下去", "就是胜利", "住"],
+        "成功": ["了", "恭喜", "上岸"],
+        "上岸": ["了", "恭喜", "成功"],
+        "恭喜": ["发财", "你", "上岸"],
+        "发财": ["了", "恭喜", "暴富"],
+        "暴富": ["了", "恭喜", "发财"],
+        "好运": ["连连", "常伴", "来"],
+        "平安": ["顺利", "喜乐", "健康"],
+        "健康": ["长寿", "快乐", "平安"],
+        "快乐": ["每一天", "幸福", "安康"],
+        "幸福": ["美满", "快乐", "安康"],
+        "美满": ["幸福", "家庭", "生活"],
+        "顺利": ["平安", "完成", "通过"],
+        "通过": ["了", "考试", "审核"],
+        "审核": ["通过了吗", "多久", "结果"],
+        "结果": ["出来了吗", "怎么样", "通知"],
+        "通知": ["我一下", "到了", "发了"],
+        "消息": ["收到了吗", "回一下", "发了"],
+        "回一下": ["消息", "电话", "我"],
+        "回电话": ["给我", "一下", "方便吗"],
+        "接电话": ["方便吗", "一下", "了"],
+        "打电话": ["给我", "方便吗", "聊一下"],
+        "聊一下": ["方便吗", "微信", "电话"],
+        "聊聊": ["吧", "微信", "近况"],
+        "近况": ["怎么样", "如何", "好吗"],
+        "最近": ["怎么样", "忙吗", "好吗"],
+        "忙吗": ["最近", "有空吗", "吃饭了吗"],
+        "累吗": ["休息一下", "辛苦了", "早点休息"],
+        "辛苦": ["了", "你了", "啦"],
+        "休息": ["一下", "吧", "好了吗"],
+        "早点": ["休息", "睡", "回家"],
+        "晚点": ["见", "聊", "回"],
+        "改天": ["再聊", "再约", "见"],
+        "改日": ["再聊", "再约", "见"],
+        "下次": ["再聊", "再约", "见"],
+        "下回": ["再聊", "再约", "见"],
+        "回头": ["再聊", "再约", "见"],
+        "回头见": ["拜拜", "再见"],
+        "拜拜": ["晚安", "再见", "回头见"],
+        "晚安": ["好梦", "早点休息", "拜拜"],
+        "好梦": ["晚安", "成真", "连连"],
+        "早安": ["呀", "新的一天", "加油"],
+        "午安": ["呀", "休息一下", "好梦"],
+        "晚安啦": ["好梦", "拜拜"],
+        "早上好": ["呀", "新的一天", "加油"],
+        "中午好": ["呀", "吃饭了吗", "休息一下"],
+        "下午好": ["呀", "忙吗", "喝茶"],
+        "晚上好": ["呀", "吃饭了吗", "休息"],
     ]
 
     /// 高频常用词（排序加成，生僻词自然沉底）。
     static let commonWords: Set<String> = [
-        "你好", "谢谢", "好的", "可以", "没问题", "在吗",
-        "中国", "手机", "荣耀", "微信", "电话", "地址",
-        "时间", "今天", "明天", "昨天", "现在", "什么",
-        "怎么", "多少", "多少钱", "为什么", "哪里",
-        "我们", "你们", "他们", "自己", "朋友", "工作",
-        "吃饭", "睡觉", "回家", "知道", "喜欢", "觉得",
-        "需要", "想要", "我想", "优惠", "价格", "库存",
-        "现货", "国补", "分期", "以旧换新", "到手价",
-        "马上", "稍等", "收到", "麻烦", "辛苦", "注意",
-        "安全", "健康", "快乐", "生日", "恭喜", "晚安",
-        "早上好", "再见", "对不起", "不好意思", "没关系",
-        "不客气", "请问", "老板", "客户", "门店", "店长",
-        "充电器", "钢化膜", "手机壳", "贴膜", "耳机",
-        "平板", "电脑", "手表", "屏幕", "电池", "内存",
-        "拍照", "续航", "快充", "保修", "售后", "配置",
-        "没有", "不是", "是的", "对的", "真的", "可能",
-        "应该", "已经", "正在", "经常", "一起", "全部",
-        "特别", "非常", "比较", "选择", "决定", "打算",
-        "介绍", "推荐", "建议", "问题", "方法", "原因",
-        "结果", "事情", "东西", "地方", "时候", "方便",
-        "简单", "重要", "便宜", "划算", "免费", "活动",
-        "到货", "缺货", "订单", "预约", "付款", "退款",
-        "发票", "合同", "身份证", "云闪付", "花呗",
-        "免息", "首付", "回收", "估价", "原装", "正品",
-        "全新", "二手", "样机", "自提", "安装", "使用",
+        "屏幕", "再见", "决定", "工作", "现在", "时间",
+        "朋友", "他们", "没关系", "门店", "样机", "内存",
+        "稍等", "多少", "充电器", "吃饭", "晚安", "续航",
+        "免费", "在吗", "一起", "不是", "回收", "首付",
+        "为什么", "预约", "什么", "事情", "荣耀", "售后",
+        "原装", "不客气", "店长", "优惠", "以旧换新", "云闪付",
+        "建议", "正品", "重要", "花呗", "免息", "麻烦",
+        "可能", "快充", "睡觉", "合同", "今天", "方便",
+        "谢谢", "退款", "到货", "马上", "原因", "你们",
+        "电池", "估价", "我们", "恭喜", "库存", "自己",
+        "快乐", "问题", "可以", "自提", "划算", "结果",
+        "安装", "早上好", "发票", "不好意思", "我想", "比较",
+        "钢化膜", "付款", "好的", "东西", "方法", "对的",
+        "便宜", "平板", "全新", "生日", "到手价", "电话",
+        "应该", "分期", "介绍", "没问题", "安全", "客户",
+        "贴膜", "注意", "昨天", "地方", "特别", "你好",
+        "老板", "简单", "知道", "拍照", "微信", "哪里",
+        "手机", "国补", "选择", "手机壳", "怎么", "觉得",
+        "真的", "推荐", "经常", "对不起", "多少钱", "全部",
+        "喜欢", "已经", "活动", "价格", "缺货", "想要",
+        "中国", "地址", "需要", "没有", "保修", "打算",
+        "健康", "身份证", "明天", "配置", "电脑", "二手",
+        "请问", "时候", "非常", "使用", "回家", "耳机",
+        "手表", "订单", "现货", "正在", "是的", "老师",
+        "产品", "快速", "支付宝", "公司", "销售", "维修",
+        "快递", "学生", "但是", "因为", "还有", "所以",
+        "如果", "折扣", "收到", "辛苦",
     ]
 
     // MARK: 候选收尾（去重 + 排序 + 截断）
@@ -1644,7 +1921,14 @@ final class ImeEngine {
             }
             return $0.text < $1.text
         }
-        return Array(sorted.prefix(40))
+        var out = Array(sorted.prefix(40))
+        // 兜底原文永远留一个位置（删词后仍能上屏）。
+        if let raw = sorted.first(where: { $0.kind == .raw }),
+           !out.contains(where: { $0.kind == .raw }) {
+            if out.count >= 40 { out[39] = raw }
+            else { out.append(raw) }
+        }
+        return out
     }
 }
 
@@ -1701,237 +1985,6 @@ extension ImeEngine {
     static let commonChars =
         "的一是了不在有个人这上中大为来我到出要以时和地们得可下对生也子就道他会多发于自之用年过家学对可她里后小么心多天而能好都然没日于起还发成事只作当想看文无开手十用主行方又如前所本见经头面公同三已老从动两长知民样现分将外但身些与高意进把法此好回二理起小物现实加量都两体制机当使点从业本去把性好应开它合还因由其些然前外天政四日那社义事平形相全表间样与关各重新线内数正心反你明看原又么利比或但质气第向道命此变条只没结解问意建月公无系军很情者最立代想已通并提直题党程展五果料象员革位入常文总次品式活设及管特件长求老头基资边流路级少图山统接知较将组见计别她手角期根论运农指几九区强放决西被干做必战先回则任取据处队南给色光门即保治北造百规热领七海口东导器压志世金增争济阶油思术极交受联什认六共权收证改清己美再采转更单风切打白教速花带安场身车例真务具万每目至达走积示议声报斗完类八离华名确才科张信马节话米整空元况今集温传土许步群广石记需段研界拉林律叫且究观越织装影算低持音众书布复容儿须际商非验连断深难近矿千周委素技备半办青省列习响约支般史感劳便团往酸历市克何除消构府称太准精值号率族维划选标写存候毛亲快效斯院查江型眼王按格养易置派层片始却专状育厂京识适属圆包火住调满县局照参红细引听该铁价严龙飞"
 
-    /// 扩充词库（手工整理：日常 + 门店 + 数码）。
-    /// 格式：全拼=词1/词2，空格分隔。
-    static let extraWords: [(String, String)] = {
-        let raw = """
-        rongyaoshouji=荣耀手机 nihaoma=你好吗 xiexieni=谢谢你 \
-        zaoshanghao=早上好 wanshanghao=晚上好 wanan=晚安 \
-        zaoan=早安 shengrikuaile=生日快乐 xinniankuaile=新年快乐 \
-        gongxifacai=恭喜发财 yilupingan=一路平安 wanshiruyi=万事如意 \
-        dianzhang=店长 dianyuan=店员 guke=顾客 shoujia=售价 \
-        youhuijia=优惠价 daoshoujia=到手价 butie=补贴 \
-        guojiabutie=国家补贴 yunshanfu=云闪付 huabei=花呗 \
-        baitiao=白条 mianxi=免息 shoufu=首付 yuegong=月供 \
-        jiuji=旧机 huishou=回收 gujia=估价 tiemo=贴膜 \
-        shoujike=手机壳 ganghuamo=钢化膜 chongdianqi=充电器 \
-        chongdianbao=充电宝 kuaichongtou=快充头 lanya=蓝牙 \
-        zhinengshoubiao=智能手表 pingbandiannao=平板电脑 \
-        bijiben=笔记本 xianshiqi=显示器 jianpan=键盘 \
-        shubiao=鼠标 luyouqi=路由器 yunxingneicun=运行内存 \
-        jishenneicun=机身内存 shexiangtou=摄像头 zhushe=主摄 \
-        qianzhi=前置 houzhi=后置 yejing=夜景 fangdou=防抖 \
-        shuaxinlv=刷新率 fenbianlv=分辨率 liangdu=亮度 \
-        huyan=护眼 dianchirongliang=电池容量 chuliqi=处理器 \
-        xinpian=芯片 xitong=系统 shengji=升级 gengxin=更新 \
-        beifen=备份 huifu=恢复 shuaji=刷机 jiesuo=解锁 \
-        mima=密码 zhiwen=指纹 mianbushibie=面部识别 \
-        renlianshibie=人脸识别 baoxiuqi=保修期 suipingxian=碎屏险 \
-        yanbao=延保 weixiu=维修 huanping=换屏 \
-        huandianchi=换电池 jiance=检测 guzhang=故障 \
-        heiping=黑屏 siji=死机 kadun=卡顿 fare=发热 \
-        haodian=耗电 xinhao=信号 wangluo=网络 liuliang=流量 \
-        taocan=套餐 kuandai=宽带 yingyeting=营业厅 \
-        dingdan=订单 yuding=预订 yuyue=预约 daohuo=到货 \
-        quehuo=缺货 buhuo=补货 pandian=盘点 xiaoliang=销量 \
-        yeji=业绩 ticheng=提成 paiban=排班 jiaoban=交班 \
-        zaoban=早班 wanban=晚班 xiuxi=休息 qingjia=请假 \
-        jiaban=加班 kaihui=开会 peixun=培训 huodong=活动 \
-        cuxiao=促销 zengpin=赠品 lipin=礼品 choujiang=抽奖 \
-        zajindan=砸金蛋 zhibo=直播 tuangou=团购 miaosha=秒杀 \
-        pindan=拼单 baojia=报价 dijia=底价 chengben=成本 \
-        lirun=利润 cangku=仓库 jinhuo=进货 chuhuo=出货 \
-        tuihuo=退货 huanhuo=换货 kefu=客服 tousu=投诉 \
-        pingjia=评价 haoping=好评 chaping=差评 huifang=回访 \
-        genjin=跟进 yixiang=意向 chengjiao=成交 qiandan=签单 \
-        kaidan=开单 shouyin=收银 saoma=扫码 fukuanma=付款码 \
-        erweima=二维码 tiaoxingma=条形码 chuanhao=串号 \
-        jihuo=激活 kaiji=开机 guanji=关机 chongqi=重启 \
-        shezhi=设置 zhuomian=桌面 tubiao=图标 yingyong=应用 \
-        ruanjian=软件 yingjian=硬件 zhanghao=账号 denglu=登录 \
-        zhuce=注册 yanzhengma=验证码 duanxin=短信 \
-        tongzhi=通知 xiaoxi=消息 pengyouquan=朋友圈 \
-        gongzhonghao=公众号 xiaochengxu=小程序 \
-        qiyeweixin=企业微信 dingding=钉钉 feishu=飞书 \
-        juede=觉得 renwei=认为 dasuan=打算 jueding=决定 \
-        xuanze=选择 bijiao=比较 kaolu=考虑 shangliang=商量 \
-        taolun=讨论 jieshi=解释 shuoming=说明 jieshao=介绍 \
-        tuijian=推荐 jianyi=建议 yijian=意见 xiangfa=想法 \
-        wenti=问题 daan=答案 fangfa=方法 banfa=办法 \
-        yuanyin=原因 jieguo=结果 qingkuang=情况 shiqing=事情 \
-        dongxi=东西 difang=地方 shihou=时候 like=立刻 \
-        ganjin=赶紧 manman=慢慢 kuaidian=快点 dengdeng=等等 \
-        yiqi=一起 yigong=一共 quanbu=全部 bufen=部分 \
-        dabufen=大部分 chabuduo=差不多 tebie=特别 \
-        feichang=非常 shifen=十分 xiangdang=相当 gengjia=更加 \
-        yuelaiyue=越来越 yijing=已经 cengjing=曾经 \
-        ganggang=刚刚 zhengzai=正在 jiangyao=将要 kuaiyao=快要 \
-        yizhi=一直 jingchang=经常 youshihou=有时候 ouer=偶尔 \
-        conglai=从来 yongyuan=永远 zanshi=暂时 linshi=临时 \
-        tiqian=提前 zhunshi=准时 chidao=迟到 zaodao=早到 \
-        wandian=晚点 baba=爸爸 mama=妈妈 gege=哥哥 \
-        jiejie=姐姐 didi=弟弟 meimei=妹妹 erzi=儿子 \
-        nver=女儿 haizi=孩子 baobao=宝宝/包包 laogong=老公 \
-        laopo=老婆 zhangfu=丈夫 qizi=妻子 fumu=父母 \
-        yeye=爷爷 nainai=奶奶 waigong=外公 waipo=外婆 \
-        shushu=叔叔 ayi=阿姨 linju=邻居 tongxue=同学 \
-        nanpengyou=男朋友 nvpengyou=女朋友 keren=客人 \
-        zhuren=主人 siji=司机 kuaidiyuan=快递员 \
-        waimaiyuan=外卖员 fuwuyuan=服务员 shouhuoyuan=售货员 \
-        daogou=导购 jingli=经理 zhuguan=主管 yuangong=员工 \
-        xinren=新人 shifu=师傅 xiaojie=小姐 dage=大哥 \
-        dajie=大姐 zaofan=早饭 wufan=午饭 wanfan=晚饭 \
-        yexiao=夜宵 waimai=外卖 kuaidi=快递 baoguo=包裹 \
-        maicai=买菜 zuofan=做饭 xiwan=洗碗 xizao=洗澡 \
-        shuaya=刷牙 xilian=洗脸 shutou=梳头 huazhuang=化妆 \
-        chuanyi=穿衣 yifu=衣服 kuzi=裤子 xiezi=鞋子 \
-        wazi=袜子 maozi=帽子 yanjing=眼镜 yaoshi=钥匙 \
-        qianbao=钱包 xianjin=现金 lingqian=零钱 \
-        yinhangka=银行卡 xinyongka=信用卡 xingshizheng=行驶证 \
-        chepai=车牌 jiayou=加油 tingche=停车 duche=堵车 \
-        honglvdeng=红绿灯 lukou=路口 xiaoqu=小区 louxia=楼下 \
-        loushang=楼上 dianti=电梯 louti=楼梯 fangjian=房间 \
-        keting=客厅 woshi=卧室 chufang=厨房 \
-        weishengjian=卫生间 yangtai=阳台 chuanghu=窗户 \
-        kongtiao=空调 bingxiang=冰箱 xiyiji=洗衣机 \
-        shafa=沙发 zhuozi=桌子 yizi=椅子 chuangshang=床上 \
-        beizi=被子 zhentou=枕头 shangwu=上午 zhongwu=中午 \
-        xiawu=下午 wanshang=晚上 zaoshang=早上 yeli=夜里 \
-        lingchen=凌晨 zhoumo=周末 xingqi=星期 xingqiji=星期几 \
-        yuefen=月份 jinnian=今年 mingnian=明年 qunian=去年 \
-        benyue=本月 shanggeyue=上个月 xiageyue=下个月 \
-        shengri=生日 jieri=节日 chunjie=春节 zhongqiu=中秋 \
-        guoqing=国庆 yuandan=元旦 zhounian=周年 \
-        jinianri=纪念日 jiaqi=假期 fangjia=放假 chuchai=出差 \
-        lvyou=旅游 daojia=到家 chufa=出发 daoda=到达 \
-        fanhui=返回 likai=离开 huilai=回来 guoqu=过去 \
-        guolai=过来 jinqu=进去 chulai=出来 shangqu=上去 \
-        xialai=下来 nanguo=难过 shangxin=伤心 zhaoji=着急 \
-        danxin=担心 leile=累了 ele=饿了 kele=渴了 \
-        kunle=困了 touteng=头疼 duziteng=肚子疼 ganmao=感冒 \
-        fashao=发烧 kesou=咳嗽 chiyao=吃药 dazhen=打针 \
-        zhuyuan=住院 chuyuan=出院 yundong=运动 paobu=跑步 \
-        youyong=游泳 daqiu=打球 jianshen=健身 jianfei=减肥 \
-        buhaoyisi=不好意思 duibuqi=对不起 meiguanxi=没关系 \
-        bukeqi=不客气 mafanni=麻烦你 xinkule=辛苦了 \
-        gongxi=恭喜 zhuni=祝你 xiwangni=希望你 \
-        zhuyianquan=注意安全 zaodianxiuxi=早点休息 \
-        mingtianjian=明天见 huitoujian=回头见 zaijian=再见 \
-        baibai=拜拜 wuan=午安 nuli=努力 jianchi=坚持 \
-        chenggong=成功 shibai=失败 shunli=顺利 pingan=平安 \
-        kuaile=快乐 xingfu=幸福 meihao=美好 piaoliang=漂亮 \
-        haokan=好看 haochi=好吃 haoting=好听 haowan=好玩 \
-        youyisi=有意思 meiyisi=没意思 wuliao=无聊 youqu=有趣 \
-        lihai=厉害 youxiu=优秀 congming=聪明 renzhen=认真 \
-        zixi=仔细 fangbian=方便 mafan=麻烦 jiandan=简单 \
-        fuza=复杂 rongyi=容易 kunnan=困难 zhongyao=重要 \
-        biyao=必要 zhuyao=主要 jiben=基本 yiban=一般/一半 \
-        putong=普通 teshu=特殊 zhengchang=正常 qiguai=奇怪 \
-        youming=有名 chuming=出名 liuxing=流行 shimao=时髦 \
-        pianyi=便宜 guile=贵了 huasuan=划算 shihui=实惠 \
-        mianfei=免费 dazhe=打折 youhuiquan=优惠券 \
-        manjian=满减 jifen=积分 huiyuan=会员 huiyuanka=会员卡 \
-        yige=一个 liangge=两个 sange=三个 zhege=这个 \
-        nage=那个/哪个 meige=每个 jige=几个 yici=一次 \
-        yibian=一遍 diyige=第一个 zuihao=最好 zuida=最大 \
-        zuixiao=最小 zuigao=最高 zuidi=最低 zuiduo=最多 \
-        zuishao=最少 zuikuai=最快 zuiman=最慢 zuiyuan=最远 \
-        genghao=更好 gengda=更大 gengduo=更多 gengshao=更少 \
-        gengkuai=更快 qingtian=晴天 yintian=阴天 \
-        guafeng=刮风 dalei=打雷 shandian=闪电 caihong=彩虹 \
-        wendu=温度 jiangwen=降温 shengwen=升温 lengle=冷了 \
-        rele=热了 liangkuai=凉快 nuanhuo=暖和 ganzao=干燥 \
-        chaoshi=潮湿 kongqi=空气 wumai=雾霾 beijing=北京 \
-        shanghai=上海 guangzhou=广州 shenzhen=深圳 \
-        hangzhou=杭州 nanjing=南京 chengdu=成都 \
-        chongqing=重庆 wuhan=武汉 xian=西安 suzhou=苏州 \
-        tianjin=天津 zhengzhou=郑州 changsha=长沙 \
-        hefei=合肥 fuzhou=福州 xiamen=厦门 qingdao=青岛 \
-        dalian=大连 shenyang=沈阳 haerbin=哈尔滨 \
-        kunming=昆明 guiyang=贵阳 nanning=南宁 haikou=海口 \
-        sanya=三亚 lasa=拉萨 wulumuqi=乌鲁木齐 zhongguo=中国 \
-        meiguo=美国 riben=日本 hanguo=韩国 yingguo=英国 \
-        faguo=法国 deguo=德国 taiguo=泰国 yuenan=越南 \
-        xinjiapo=新加坡 malaixiya=马来西亚 \
-        wohaole=我好了 wohuilaile=我回来了 \
-        nizaiganma=你在干嘛 chilesama=吃了吗 \
-        shuilema=睡了吗 daolema=到了吗 \
-        zenmeyang=怎么样 haomeihao=好没好 \
-        youkongma=有空吗 fangbianma=方便吗 \
-        kanyixia=看一下 dengyixia=等一下 \
-        shaohoubangni=稍后帮你 \
-        meiyou=没有 bushi=不是 \
-        shide=是的 duide=对的 haoya=好呀 xingde=行的 \
-        buxing=不行 buyao=不要 buneng=不能 buhui=不会 \
-        buxiang=不想 buzhi=不知 bucuo=不错 buhao=不好 \
-        henhao=很好 zhende=真的 jiade=假的 kenengshi=可能是 \
-        yinggaishi=应该是 jiushi=就是 haiyou=还有 \
-        yehao=也好 doushi=都是 douhao=都好 \
-        quanbuhao=全部好 zhuyidian=注意点 \
-        xiaoxindian=小心点 manmanlai=慢慢来 \
-        buyongxie=不用谢 buxie=不谢 weishenmene=为什么呢 \
-        zenmeban=怎么办 zenmeshuo=怎么说 \
-        shenmeyisi=什么意思 shenmeshihou=什么时候 \
-        duoshaoqian=多少钱 guiyidian=贵一点 \
-        pianyidian=便宜一点 zaipianyi=再便宜 \
-        zuidiyouhui=最低优惠 huodongjia=活动价 \
-        tesong=特送 zengsong=赠送 maizeng=买赠 \
-        \
-        yuanzhuang=原装 zhengpin=正品 quanxin=全新 \
-        erjishou=二手 jiuwu=九五 xinji=新机 \
-        yangji=样机 tiyanji=体验机 zhanji=展机 \
-        kucunliang=库存量 buhuozhong=补货中 \
-        yudingzhong=预订中 daohuole=到货了 \
-        meihuo=没货 youhuo=有货 \
-        mingtiandao=明天到 houtiandao=后天到 \
-        jintianfa=今天发 mingtianda=明天达 \
-        kuaisong=快送 tongcheng=同城 ziti=自提 \
-        songhuoshangmen=送货上门 anzhuan=安装 \
-        tiaoshi=调试 jiaoni=教你 caozuo=操作 \
-        shiyong=使用 jiaocheng=教程 shuoming=说明 \
-        wendang=文档 ziliao=资料 \
-        faxinxia=发信息 fageini=发给你 faguolai=发过来 \
-        fatu=发图 shipintonghua=视频通话 yuyintonghua=语音通话 \
-        dakai=打开 guanbi=关闭 dianji=点击 \
-        huadong=滑动 shanghua=上滑 xiahua=下滑 \
-        zuohua=左滑 youhua=右滑 dianan=点按 \
-        changan=长按 shuangji=双击 shoushi=手势 \
-        zhendong=震动 tishi=提示 tanchuang=弹窗 \
-        dingbu=顶部 dibu=底部 zuobian=左边 \
-        youbian=右边 zhongjian=中间 zuoshang=左上 \
-        youshang=右上 zuoxia=左下 youxia=右下 duoshaoqian=多少钱 zenmemai=怎么卖 youmeiyou=有没有 shibushi=是不是 haobuhao=好不好 xingbuxing=行不行 kebukeyi=可不可以 nengbuneng=能不能 yaobuyao=要不要 qubuqu=去不去 laibulai=来不来 maibumai=买不买 guibugui=贵不贵 yuanbuyuan=远不远 dabuda=大不大 xiaobuxiao=小不小 duobuduo=多不多 woxiang=我想 woyao=我要 qingwen=请问 zhekuan=这款 bangwo=帮我 chayixia=查一下 suanyixia=算一下 fawo=发我 jiamei=加我 daoshou=到手 youhuili=优惠力 peizhi=配置 paizhao=拍照 xiaoguo=效果 qingxi=清晰 huyanping=护眼屏 gouyong=够用 huasuanjia=划算价 zhongguoren=中国人 xuexi=学习 shenghuo=生活 jiating=家庭 xingfu=幸福 jiankang=健康 pinganshunli=平安顺利 laile=来了 shoudaole=收到了 \
-        kandao=看到 tingdao=听到 zuohao=做好 maihao=买好 \
-        dinghao=订好 yuehao=约好 shuohao=说好 xuanhao=选好 \
-        zhuanghao=装好 tiehao=贴好 dianliang=电量 \
-        yanse=颜色 heise=黑色 baise=白色 luse=绿色 \
-        lanse=蓝色 hongse=红色 zise=紫色 huise=灰色 \
-        jinse=金色 yinse=银色 fense=粉色 banben=版本 \
-        biaopei=标配 gaopei=高配 dingpei=顶配 \
-        qijianban=旗舰版 xingjiabi=性价比 yuanjia=原价 \
-        xianjia=现价 guobuhou=国补后 mianxifenqi=免息分期 \
-        quankuan=全款 weikuan=尾款 saomazhifu=扫码支付 \
-        shuakazhifu=刷卡支付 tihuo=提货 quhuo=取货 \
-        fahuole=发货了 shishikan=试试看 bijiaoyixia=比较一下 \
-        neicunban=内存版 cunchuban=存储版 chongman=充满
-        """
-        var out: [(String, String)] = []
-        var seen = Set<String>()
-        for token in raw.split(whereSeparator: {
-            $0 == " " || $0 == "\n"
-        }) {
-            let parts = token.split(separator: "=",
-                                    maxSplits: 1)
-            guard parts.count == 2 else { continue }
-            for text in parts[1].split(separator: "/") {
-                let pair = (String(parts[0]), String(text))
-                if seen.insert(pair.0 + "|" + pair.1)
-                    .inserted {
-                    out.append(pair)
-                }
-            }
-        }
-        return out
-    }()
     // MARK: 五笔 / 双拼
 
     /// 五笔候选：常用字词编码前缀匹配，精确优先。

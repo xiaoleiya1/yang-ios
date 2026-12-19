@@ -213,7 +213,7 @@ struct KeyboardGuideView: View {
 
     private var footer: some View {
         HStack(spacing: 6) {
-            Text("YANG 键盘 7.5")
+            Text("YANG 键盘 7.6")
             Text("·")
             Button(diagCopied ? "已复制" : "复制诊断") {
                 UIPasteboard.general.string =

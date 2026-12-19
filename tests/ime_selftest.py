@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""YANG 输入法 7.4 引擎自测：解析 Swift 词库/修正表，
+"""YANG 输入法 7.6 引擎自测：解析 Swift 词库/修正表，
 复刻 ImeEngine 候选评分与 VoiceCorrector 逻辑验证。
 无 Swift 编译器环境下用；与 Swift 同步维护评分常量。"""
 import pathlib, re, sys
@@ -13,7 +13,7 @@ syl_sec = lex.split("static let words")[0]
 syllables = dict(re.findall(r'"([a-z]+)":\s*"([^"]+)"', syl_sec))
 for k,v in re.findall(r'"([a-z]+)":\s*"([^"]+)"', eng.split("extraSyllables")[1].split("]")[0]):
     syllables.setdefault(k,v)
-words_sec = lex.split("static let words")[1].split("englishWords")[0]
+# 7.6 两端共用词表：bigWords 全拼=词@词频
 word_dict = {}
 def add_word(code,text,freq):
     lst = word_dict.setdefault(code,[])
@@ -22,17 +22,9 @@ def add_word(code,text,freq):
             if freq>e[1]: e[1]=freq
             return
     lst.append([text,freq])
-for code, arr in re.findall(r'"([a-z]+)":\s*\[([^\]]+)\]', words_sec):
-    for i,t in enumerate(re.findall(r'"([^"]+)"',arr)):
-        add_word(code,t,70-i*6)
-raw = eng.split('let raw = """')[1].split('"""')[0]
-seen=set()
-for tok in raw.split():
-    if "=" not in tok: continue
-    code,texts = tok.split("=",1)
-    for t in texts.split("/"):
-        if (code,t) in seen: continue
-        seen.add((code,t)); add_word(code,t,62)
+big_sec = lex.split("static let bigWords")[1].split("englishWords")[0]
+for code,text,freq in re.findall(r'([a-z]+)=([^\s@"]+)@(\d+)', big_sec):
+    add_word(code,text,int(freq))
 for code in word_dict: word_dict[code].sort(key=lambda e:-e[1])
 common_words = set(re.findall(r'"([^"]+)"', eng.split("commonWords: Set<String> = [")[1].split("]")[0]))
 common_chars = re.search(r'commonChars =\s*\n?\s*"([^"]+)"', eng).group(1)
@@ -192,7 +184,13 @@ def finalize(pool):
         if ex is None or cand[4]>ex[4] or (cand[4]==ex[4] and cand[1]>ex[1]):
             best[cand[0]]=cand
     visible=[c for c in best.values() if c[3] in ("raw","custom") or not is_demoted(c[2],c[0])]
-    return sorted(visible,key=lambda c:(-c[4],-c[1],c[0]))[:40]
+    out=sorted(visible,key=lambda c:(-c[4],-c[1],c[0]))
+    res=out[:40]
+    raw=[c for c in out if c[3]=="raw"]
+    if raw and not any(c[3]=="raw" for c in res):
+        if len(res)>=40: res[39]=raw[0]
+        else: res.append(raw[0])
+    return res
 
 CONFUSIONS=[("zh","z"),("ch","c"),("sh","s"),("n","l"),("r","l"),("f","h"),
 ("an","ang"),("en","eng"),("in","ing"),("ian","iang"),("uan","uang"),
@@ -274,7 +272,8 @@ def pinyin_candidates(inp,context=''):
     for j in range(n,0,-1):
         sub=inp[:j]
         for t,f in word_dict.get(sub,[])[:4]:
-            add(t,j,sub,"word",720+f if j==n else 520+j*8+f*0.5)
+            sw = sub in syllables and len(t)>1
+            add(t,j,sub,"word",(635+f*0.2) if sw else (720+f if j==n else 520+j*8+f*0.5))
         if sub in syllables:
             for r,ch in enumerate(syllables[sub][:(10 if j==n else 3)]):
                 add(ch,j,sub,"char",660-r*10-char_rank(ch)*0.01 if j==n else 470+j*8-r*6-char_rank(ch)*0.05)
@@ -283,12 +282,14 @@ def pinyin_candidates(inp,context=''):
         for code in prefix_range(sorted_word_codes,inp):
             if code==inp: continue
             extra=len(code)-n
-            base=640-extra*20 if extra<=2 else (450-extra*8 if exact_done else 610-extra*10)
+            base=(585-extra*15) if exact_done else (640-extra*20 if extra<=2 else 610-extra*10)
             for t,f in word_dict[code][:2]:
                 add(t,n,code,"prediction",base+f*0.3)
     if n>=2:
+        pinyin_like = inp in syllables or any(k.startswith(inp) and k!=inp for k in syllables)
+        ini_base = 565 if pinyin_like else 615
         for code,t,f in initials_index.get(inp,[])[:6]:
-            add(t,n,code,"initials",615+f*0.3)
+            add(t,n,code,"initials",ini_base+f*0.3)
         if inp not in initials_index:
             for key in prefix_range(sorted_initials,inp):
                 if key==inp: continue
@@ -307,7 +308,8 @@ def pinyin_candidates(inp,context=''):
     if inp=="ok": add("OK",2,"ok","english",695)
     add(inp,n,inp,"raw",-100)
     base=finalize(pool)
-    if SETTINGS["fuzzy"]:
+    exact_high = any(f>=88 for t,f in word_dict.get(inp,[]))
+    if SETTINGS["fuzzy"] and not exact_high:
         existing={c[0] for c in base}; fuzzy=[]
         variants=set()
         for a,b in CONFUSIONS:
@@ -327,9 +329,13 @@ def pinyin_candidates(inp,context=''):
                 if t not in existing and not is_demoted(variant,t):
                     fuzzy.append((t,n,variant,"correction",600+f*0.3+weight_bonus(variant,t,context_next)))
         if fuzzy: base=finalize(base+fuzzy)
-    corr=corrections(inp,{c[0] for c in base})
+    corr=corrections(inp,{c[0] for c in base if c[3]!='correction'})
     merged=base.copy()
-    if corr: merged[1:1]=corr
+    if corr:
+        at=0 if corr[0][0] in common_words else min(1,len(merged))
+        ct={c[0] for c in corr}
+        merged=[c for c in merged if c[0] not in ct]
+        merged[min(at,len(merged)):min(at,len(merged))]=corr
     return merged[:40]
 
 def t9_encode(p):
@@ -344,6 +350,11 @@ for k in t9_word_index: t9_word_index[k].sort(key=lambda x:-x[2])
 for syl in syllables: t9_syl_index.setdefault(t9_encode(syl),[]).append(syl)
 for k in t9_syl_index: t9_syl_index[k].sort(key=lambda s:char_rank(syllables[s][0]))
 sorted_t9=sorted(t9_word_index)
+t9_initials_index={}
+for ini,items in initials_index.items():
+    for code,t,f in items:
+        t9_initials_index.setdefault(t9_encode(ini),[]).append((code,t,f))
+for k in t9_initials_index: t9_initials_index[k].sort(key=lambda x:-x[2])
 def t9_edges(chars,i):
     n=len(chars); edges=[]
     for ln in range(1,min(16,n-i)+1):
@@ -391,6 +402,12 @@ def t9_candidates(digits):
             base=640-extra*20 if extra<=2 else 450-extra*8
             for code,t,f in t9_word_index[dc][:2]:
                 add(t,n,code,"prediction",base+f*0.3)
+    if n>=2:
+        for code,t,f in [x for x in t9_initials_index.get(digits,[]) if x[2]>=75][:6]:
+            add(t,n,code,"initials",655+f*0.35)
+    if n==1:
+        first={"2":"啊","3":"的","4":"个","5":"了","6":"你","7":"是","8":"他","9":"我"}
+        if digits in first: add(first[digits],1,digits,"char",680)
     if digits=="65": add("OK",2,"ok","english",695)
     add(digits,n,digits,"raw",-100)
     return finalize(pool)
@@ -632,7 +649,52 @@ def run_tests():
     check("密码框不记录接线", "isSecureTextEntry" in ctrl and "actions.isSecure()" in view)
     check("纯离线语音端上", "requiresOnDeviceRecognition" in voice)
     check("润色面板如实标注", "未接入在线翻译" in view and "本地规则" in view)
-    check("版本7.4/704三处", proj.count('MARKETING_VERSION: "7.4"')==3 and proj.count('CURRENT_PROJECT_VERSION: "704"')==3)
+    check("版本7.6/706三处", proj.count('MARKETING_VERSION: "7.6"')==3 and proj.count('CURRENT_PROJECT_VERSION: "706"')==3)
+    # 7.6 微信式候选验收（首选表）
+    acc = {
+        "rongyao":"荣耀","shouji":"手机","duoshaoqian":"多少钱",
+        "woxiangmai":"我想买","xiexie":"谢谢","haode":"好的",
+        "zhidaole":"知道了","mingtian":"明天","jintian":"今天",
+        "chifan":"吃饭","huijia":"回家","shangban":"上班",
+        "youhui":"优惠","xianhuo":"现货","zhongguo":"中国",
+        "dianhua":"电话","weixin":"微信","dizhi":"地址",
+        "kucun":"库存","fenqi":"分期","guobu":"国补",
+        "baoxiu":"保修","shouhou":"售后","zaima":"在吗",
+        "meiwenti":"没问题","keyi":"可以","mashang":"马上",
+        "shaodeng":"稍等","zuotian":"昨天","xianzai":"现在",
+        "shenme":"什么","zenme":"怎么","weishenme":"为什么",
+        "duoshao":"多少","nali":"哪里","women":"我们",
+        "pengyou":"朋友","gongzuo":"工作","xiaban":"下班",
+        "shuijiao":"睡觉","zhidao":"知道","xihuan":"喜欢",
+        "kaixin":"开心","anquan":"安全","jiankang":"健康",
+        "yiyuan":"医院","xuexiao":"学校","gongsi":"公司",
+        "laoban":"老板","tianqi":"天气","xiayu":"下雨",
+        "zhifubao":"支付宝","hongbao":"红包","fapiao":"发票",
+        "shenfenzheng":"身份证","huoche":"火车","feiji":"飞机",
+        "ditie":"地铁","chaoshi":"超市","zuijin":"最近",
+        "yihou":"以后","gangcai":"刚才","suoyi":"所以",
+        "yinwei":"因为","danshi":"但是","ruguo":"如果",
+        "haishi":"还是","ranhou":"然后","yiding":"一定",
+        "keneng":"可能","yinggai":"应该","xuyao":"需要",
+        "zhunbei":"准备","kaishi":"开始","jieshu":"结束",
+        "wancheng":"完成","jixu":"继续","quxiao":"取消",
+        "queding":"确定","beijing":"北京","shanghai":"上海",
+        "hangzhou":"杭州","chengdu":"成都","shenzhen":"深圳",
+        "guangzhou":"广州","qingwen":"请问","zhekuan":"这款",
+        "youmeiyou":"有没有","shibushi":"是不是",
+        "kebukeyi":"可不可以","nengbuneng":"能不能",
+        "yaobuyao":"要不要","maibumai":"买不买",
+        "rongyaoshouji":"荣耀手机",
+        "rongyaoshoujiduoshaoqian":"荣耀手机多少钱",
+        "woxiangmairongyaoshouji":"我想买荣耀手机",
+        "rysj":"荣耀手机","zongguo":"中国",
+    }
+    for inp, want in acc.items():
+        got = texts(pinyin_candidates(inp))
+        check(f"7.6首选{inp}={want}", bool(got) and got[0]==want,
+              got[:4])
+    check("7.6词表规模", sum(len(v) for v in word_dict.values())>=9000,
+          sum(len(v) for v in word_dict.values()))
     # 语音修正
     check("语音同音+口头禅", voice_correct("嗯那个容耀手机多少钱")=="荣耀手机多少钱？", voice_correct("嗯那个容耀手机多少钱"))
     check("语音金额不误删额", voice_correct("金额是三千五百块钱")=="金额是3500元。", voice_correct("金额是三千五百块钱"))
