@@ -2,7 +2,15 @@ import Foundation
 import AVFoundation
 import Speech
 
-/// 键盘内语音识别（SFSpeechRecognizer + AVAudioEngine）。
+/// 键盘内语音识别。
+///
+/// 路由：离线模型（VoiceModelStore，SenseVoice/Zipformer
+/// 按需下载到 App Group）就绪且 sherpa-onnx 推理运行时
+/// 已接入时走离线；其余情况（未下载/引擎未接入）走
+/// 系统 SFSpeechRecognizer 兜底，面板如实标注当前
+/// 走哪条路。引擎接入点见 VoiceModels.OfflineVoiceEngine。
+///
+/// 系统兜底实现（SFSpeechRecognizer + AVAudioEngine）：
 ///
 /// 平台事实（写给维护者，也如实告诉用户）：
 /// - 键盘扩展要用麦克风，必须「允许完全访问」+ 主 App

@@ -49,8 +49,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench
-        MARKETING_VERSION: "6.0"
-        CURRENT_PROJECT_VERSION: "600"
+        MARKETING_VERSION: "6.1"
+        CURRENT_PROJECT_VERSION: "601"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
@@ -82,8 +82,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench.widget
-        MARKETING_VERSION: "6.0"
-        CURRENT_PROJECT_VERSION: "600"
+        MARKETING_VERSION: "6.1"
+        CURRENT_PROJECT_VERSION: "601"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
@@ -95,6 +95,10 @@ targets:
       - YangKeyboard
       # Shared design tokens (YangTheme) with the app target.
       - YangApp/Theme.swift
+      # Shared offline voice model specs/store (on-demand
+      # download into the App Group; model files never ship
+      # in the install package).
+      - YangApp/VoiceModels.swift
     info:
       path: YangKeyboard/Info.plist
       properties:
@@ -114,8 +118,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench.keyboard
-        MARKETING_VERSION: "6.0"
-        CURRENT_PROJECT_VERSION: "600"
+        MARKETING_VERSION: "6.1"
+        CURRENT_PROJECT_VERSION: "601"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic

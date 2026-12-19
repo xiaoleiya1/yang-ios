@@ -176,7 +176,7 @@ struct SettingsView: View {
                     SettingsRowIcon(symbol: "keyboard.fill")
                     VStack(alignment: .leading, spacing: 2) {
                         Text("YANG 键盘")
-                        Text("拼音 · 剪贴板 · 常用语 · 语音")
+                        Text("拼音 · 剪贴板 · 常用语 · 离线语音模型")
                             .font(.caption)
                             .foregroundStyle(YangTheme.secondary)
                     }

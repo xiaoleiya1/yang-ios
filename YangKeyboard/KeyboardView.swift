@@ -73,6 +73,7 @@ struct KBActions {
 struct KeyboardView: View {
     @ObservedObject var settings: KBSettings
     @StateObject private var voice = VoiceInput()
+    @ObservedObject private var voiceModels = VoiceModelStore.shared
     var actions: KBActions
 
     @State private var mode: KBMode = .pinyin
@@ -1093,19 +1094,26 @@ symbolKey(s)
                     .padding(.horizontal, 12)
             }
             HStack(spacing: 8) {
-                smallPanelButton("打开 YANG 授权") {
+                smallPanelButton("打开 YANG 授权/下载模型") {
                     actions.openURL("yang://keyboard")
                 }
                 smallPanelButton("切系统键盘听写") {
                     actions.nextKeyboard()
                 }
             }
-            Text("系统听写：切到系统键盘后点麦克风键。键盘内识别需完全访问 + YANG 已获麦克风/语音授权。")
+            // 离线入口状态如实显示：模型未下载或推理
+            // 引擎未接入时，上面麦克风走系统语音兜底。
+            Text(voiceModels.engineDescription)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(YangTheme.accent)
+                .multilineTextAlignment(.center)
+            Text("离线模型在 YANG 设置 → YANG 键盘按需下载（SenseVoice 约230MB / Zipformer 约27MB）。键盘内识别需完全访问 + YANG 已获麦克风/语音授权。")
                 .font(.caption2)
                 .foregroundStyle(YangTheme.secondary)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { voiceModels.refresh() }
     }
 
     // MARK: - 键盘设置（高度 / 单手 / 悬浮）

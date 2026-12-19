@@ -52,6 +52,19 @@
 不加载网页。远程设备认定优先同局域网 ADB 直连，状态标注
 ADB/无障碍/中继。
 
+## 离线语音模型（按需下载）
+模型不进安装包：设置 → YANG 键盘 → 离线语音模型，二选一下载到
+App Group 共享容器 `VoiceModels/`，键盘扩展读取（需完全访问）。
+- SenseVoiceSmall INT8 约 230 MB：准确率最高，中英日韩粤，
+  非流式带标点；官方 SHA-256 强制校验。
+- Zipformer Small CTC 中文 INT8 约 27 MB：流式边说边出字；
+  首次下载记录大小+SHA-256 清单，之后校验比对清单。
+下载前查可用空间（模型×1.15+50 MB），逐文件 .part 落盘、
+校验通过才改名，可取消/校验/删除/切换。未下载时键盘语音
+走系统识别兜底并如实标注。推理运行时（sherpa-onnx
+xcframework）接入点在 `YangApp/VoiceModels.swift` 的
+`OfflineVoiceEngine`，未接入前不假装离线识别。
+
 ## 构建 IPA
 iOS 应用必须用 Apple 证书签名才能装到 iPhone，服务器是 Linux，
 没有 Xcode，无法直接产出可安装的 IPA。两条路：

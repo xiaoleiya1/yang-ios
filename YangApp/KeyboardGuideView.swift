@@ -11,6 +11,7 @@ struct KeyboardGuideView: View {
     @State private var testText = ""
     @State private var voiceStatus = ""
     @State private var requestingVoice = false
+    @ObservedObject private var voiceModels = VoiceModelStore.shared
 
     var body: some View {
         ZStack {
@@ -20,6 +21,7 @@ struct KeyboardGuideView: View {
                            spacing: YangLayout.sectionGap) {
                     stepsCard
                     voiceCard
+                    voiceModelCard
                     testCard
                     featuresCard
                 }
@@ -33,7 +35,10 @@ struct KeyboardGuideView: View {
         .navigationTitle("YANG 键盘")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
-        .onAppear { refreshVoiceStatus() }
+        .onAppear {
+            refreshVoiceStatus()
+            voiceModels.refresh()
+        }
     }
 
     private var stepsCard: some View {
@@ -141,6 +146,135 @@ struct KeyboardGuideView: View {
         }
     }
 
+    /// 离线语音模型：按需下载（不占安装包），二选一。
+    /// 未下载/引擎未接入时键盘语音走系统识别兜底，
+    /// 这里如实显示当前实际走哪条路。
+    private var voiceModelCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            YangSectionTitle("离线语音模型")
+            VStack(alignment: .leading, spacing: 14) {
+                Text("模型按需下载，不塞进安装包。下载后存在本机共享容器，键盘直接读；不用可随时删除。当前：\(voiceModels.engineDescription)。")
+                    .font(.footnote)
+                    .foregroundStyle(YangTheme.secondary)
+                ForEach(VoiceModelSpec.all) { spec in
+                    voiceModelRow(spec)
+                }
+                if !voiceModels.message.isEmpty {
+                    Text(voiceModels.message)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(YangTheme.accent)
+                }
+                Text("本机可用空间 \(VoiceModelStore.formatBytes(voiceModels.freeBytes())) · 下载会先查空间、下载后做 SHA-256 校验，损坏自动丢弃。")
+                    .font(.caption)
+                    .foregroundStyle(YangTheme.secondary)
+            }
+            .yangGroupedCard()
+        }
+    }
+
+    private func voiceModelRow(_ spec: VoiceModelSpec) -> some View {
+        let state = voiceModels.state(spec.id)
+        let selected = voiceModels.selectedID == spec.id
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Button {
+                    voiceModels.select(spec.id)
+                } label: {
+                    Image(systemName: selected
+                          ? "largecircle.fill.circle" : "circle")
+                        .font(.system(size: 20))
+                        .foregroundStyle(selected
+                            ? YangTheme.accent
+                            : YangTheme.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("选用\(spec.title)")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(spec.title)
+                        .font(.subheadline.weight(.semibold))
+                    Text("\(spec.tagline) · \(spec.detail)")
+                        .font(.caption)
+                        .foregroundStyle(YangTheme.secondary)
+                }
+                Spacer()
+                Text(voiceModelStateText(spec, state))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(state == .ready
+                        ? YangTheme.accent : YangTheme.secondary)
+            }
+            if case .downloading(let progress) = state {
+                ProgressView(value: progress)
+                    .tint(YangTheme.accent)
+            }
+            HStack(spacing: 8) {
+                switch state {
+                case .notDownloaded, .failed:
+                    modelButton("下载", prominent: true) {
+                        voiceModels.download(spec.id)
+                    }
+                case .downloading:
+                    modelButton("取消下载", prominent: false) {
+                        voiceModels.cancelDownload(spec.id)
+                    }
+                case .verifying:
+                    modelButton("校验中…", prominent: false) {}
+                        .disabled(true)
+                case .ready:
+                    if !selected {
+                        modelButton("选用", prominent: true) {
+                            voiceModels.select(spec.id)
+                        }
+                    }
+                    modelButton("校验", prominent: false) {
+                        voiceModels.verify(spec.id)
+                    }
+                    modelButton("删除", prominent: false) {
+                        voiceModels.delete(spec.id)
+                    }
+                }
+                Spacer()
+            }
+        }
+        .padding(12)
+        .background(YangTheme.cardFill,
+                    in: RoundedRectangle(
+                        cornerRadius: YangLayout.radiusRow,
+                        style: .continuous))
+    }
+
+    private func voiceModelStateText(
+        _ spec: VoiceModelSpec,
+        _ state: VoiceModelState) -> String {
+        switch state {
+        case .notDownloaded: return "未下载"
+        case .downloading(let progress):
+            return "下载中 \(Int(progress * 100))%"
+        case .verifying: return "校验中"
+        case .ready:
+            return "已就绪 · \(VoiceModelStore.formatBytes(voiceModels.usedBytes(spec.id)))"
+        case .failed: return "失败，可重试"
+        }
+    }
+
+    private func modelButton(_ title: String,
+                             prominent: Bool,
+                             action: @escaping () -> Void)
+        -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(prominent
+                    ? YangTheme.onAccent : YangTheme.accent)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(prominent
+                    ? YangTheme.accent
+                    : YangTheme.aurora.opacity(0.55),
+                    in: Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
     private var testCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             YangSectionTitle("试打")
@@ -173,7 +307,8 @@ struct KeyboardGuideView: View {
                            "常用语：门店话术 + 自己存的")
                 featureRow("pencil.and.scribble",
                            "手写找字：写一写按笔画数找，或敲拼音查")
-                featureRow("mic.fill", "语音输入")
+                featureRow("mic.fill",
+                           "语音输入：离线模型按需下载，未下载用系统语音")
                 featureRow("slider.horizontal.3",
                            "键盘高度、单手靠左/靠右、悬浮样式")
             }
