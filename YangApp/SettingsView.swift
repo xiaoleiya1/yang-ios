@@ -39,6 +39,8 @@ struct SettingsView: View {
     @State private var uploadingDiag = false
     @State private var healthStatus = ""
     @State private var checkingHealth = false
+    /// yang://keyboard / yang://voice 深链直达键盘引导页。
+    @State private var showKeyboardGuide = false
 
     /// Server-side switch (same one as the home bell): the toggle
     /// only moves when the server confirms, via `notificationsOn`.
@@ -114,6 +116,12 @@ struct SettingsView: View {
         .onAppear {
             refreshNotificationStatus()
             checkForUpdate()
+            if UserDefaults.standard.bool(
+                forKey: "yang-open-keyboard-guide") {
+                UserDefaults.standard.set(
+                    false, forKey: "yang-open-keyboard-guide")
+                showKeyboardGuide = true
+            }
         }
         .onReceive(NotificationCenter.default.publisher(
             for: UIApplication.didBecomeActiveNotification)) { _ in
@@ -160,8 +168,33 @@ struct SettingsView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            SettingsRowDivider()
+            NavigationLink {
+                KeyboardGuideView()
+            } label: {
+                HStack(spacing: 12) {
+                    SettingsRowIcon(symbol: "keyboard.fill")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("YANG 键盘")
+                        Text("拼音 · 剪贴板 · 常用语 · 语音")
+                            .font(.caption)
+                            .foregroundStyle(YangTheme.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(
+                            YangTheme.secondary.opacity(0.7))
+                }
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
         .yangGroupedCard()
+        .navigationDestination(isPresented: $showKeyboardGuide) {
+            KeyboardGuideView()
+        }
     }
 
     /// One 本机 card: notification channel + display

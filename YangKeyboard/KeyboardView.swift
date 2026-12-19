@@ -218,7 +218,8 @@ struct KeyboardView: View {
     }
 
     private func togglePanel(_ panel: KBMode) {
-        if mode != .voice { voice.stop() }
+        // 离开语音面板（或关掉它）就停录音。
+        if panel != .voice || mode == .voice { voice.stop() }
         mode = mode == panel ? .pinyin : panel
     }
 
@@ -534,7 +535,7 @@ struct KeyboardView: View {
             ["-", "/", "：", "；", "（", "）", "¥", "＆", "＠", "＂"],
             ["。", "，", "、", "？", "！", "…", "·", "～", "《", "》"],
         ]
-        let symbols = ["#+= ", "【", "】", "｛", "｝", "＃", "％",
+        let symbols = ["【", "】", "｛", "｝", "＃", "％",
                        "＾", "＊", "＋", "＝", "＿", "＼", "｜",
                        "＜", "＞", "＄", "€", "£", "°", "℃",
                        "①", "②", "③", "★", "☆", "♥", "✓", "→", "←"]
@@ -553,8 +554,7 @@ struct KeyboardView: View {
                         .flexible(), spacing: 5), count: 8),
                     spacing: 5) {
                     ForEach(symbols, id: \.self) { s in
-                        symbolKey(s.trimmingCharacters(
-                            in: .whitespaces))
+symbolKey(s)
                     }
                 }
                 Spacer(minLength: 0)

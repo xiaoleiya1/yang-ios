@@ -136,7 +136,7 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// 键盘扩展没有 UIApplication.shared（扩展 API 禁用），
+    /// 键盘扩展不能用 UIApplication 单例（扩展 API 禁用），
     /// 打开主 App 深链走响应链 openURL:（键盘扩展通行做法），
     /// 失败再退回 extensionContext.open。
     private func openHostApp(_ urlString: String) {

@@ -337,6 +337,13 @@ final class HomeStore: ObservableObject {
     /// capsule poll only runs then; other pages get the
     /// 60s cadence, background gets nothing (5.2).
     var homeVisible = false
+    /// A home card swipe is in flight (set by HomeView).
+    /// A capsule payload landing mid-swipe is dropped
+    /// instead of applied: every @Published assignment
+    /// re-renders the whole home page, and cpu/rate jitter
+    /// made that land inside swipes regularly. The 5s
+    /// poll refetches right after the swipe settles.
+    var homePaging = false
     private var lastWidgetReloadAt = Date.distantPast
     private var capsuleInFlight = false
     private var historyInFlight = false
@@ -485,6 +492,7 @@ final class HomeStore: ObservableObject {
             defer { capsuleInFlight = false }
             let payload = await fetch(request("api/capsule"),
                                       as: CapsulePayload.self)
+            guard !homePaging else { return }
             let online = payload != nil
             if serverOnline != online { serverOnline = online }
             LiveActivityManager.shared.noteServer(online: online)

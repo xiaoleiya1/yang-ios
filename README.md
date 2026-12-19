@@ -41,6 +41,11 @@
 - `YangApp/PushManager.swift` / `KeepAliveManager.swift`：推送
   轮询与后台保活（无付费开发者账号，无 APNs 锁屏推送）。
 - `YangWidget/`：桌面小组件（通知记录）。
+- `YangKeyboard/`：YANG 键盘扩展（com.yang.workbench.keyboard，
+  拼音/英文/数字符号/表情/剪贴板/常用语/手写找字/语音，
+  高度/单手/悬浮样式，工具栏跳 yang:// 各页）。
+  启用：系统设置 → 通用 → 键盘 → 添加「YANG键盘」并开完全访问；
+  主 App 设置 → YANG 键盘有引导与语音授权。
 
 扫码登录已取消，App 内无扫码入口。推送深链（`/tools/remote/#pair=…`
 旧配对链接落远程页输码、`yang://admin`、首页）映射到对应原生页，

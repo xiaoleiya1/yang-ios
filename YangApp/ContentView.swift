@@ -195,6 +195,13 @@ struct ContentView: View {
                 }
                 route = .accounting
             case "admin": route = .admin
+            case "home": route = .home
+            case "keyboard", "voice":
+                // YANG 键盘工具栏/语音面板跳回：直达键盘
+                // 引导页（启用步骤 + 语音授权）。
+                UserDefaults.standard.set(
+                    true, forKey: "yang-open-keyboard-guide")
+                activeSheet = .settings
             case "settings": activeSheet = .settings
             default:
                 route = .home

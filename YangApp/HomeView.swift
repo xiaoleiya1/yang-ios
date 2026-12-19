@@ -2,6 +2,86 @@ import SwiftUI
 import UIKit
 import CoreLocation
 
+/// Equatable gate for the home pager (perf): `pagePosition`
+/// is @State on HomeView, so every drag frame re-evaluates
+/// the whole home body. Subtrees wrapped here (header,
+/// tools, each big card) skip their body entirely while
+/// their snapshot key is unchanged — a drag frame then only
+/// moves the two mounted cards' offsets instead of
+/// re-laying-out two glass containers, the tool grid and
+/// both cards' contents at touch rate. The key must list
+/// everything the wrapped content displays; closures are
+/// deliberately not compared (they only write @State /
+/// call the stable open callbacks). TimelineViews inside
+/// (clock, WeatherFX) keep ticking on their own schedule
+/// while gated. drawingGroup is NOT used on the cards:
+/// flattening would break the glass backdrop refraction.
+private struct PagerGate<Key: Equatable,
+                         Content: View>: View, Equatable {
+    let key: Key
+    @ViewBuilder let content: () -> Content
+    // Read so a Dynamic Type / appearance change still
+    // invalidates the gated subtree despite an equal key.
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var colorScheme
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.key == rhs.key
+    }
+    var body: some View {
+        _ = typeSize; _ = colorScheme
+        return content()
+    }
+}
+
+private struct HomeHeaderKey: Equatable {
+    var text: String
+    var taskID: String?
+    var taskRoute: String?
+    var progress: Double?
+    var taskCount: Int
+    var theme: String
+    var notificationsOn: Bool
+    var nearest: String
+    var paging: Bool
+}
+
+private struct HomeToolKey: Equatable {
+    var name: String
+    var symbol: String
+    var path: String
+    var description: String?
+}
+
+private struct HomeToolsKey: Equatable {
+    var columns: Int
+    var tools: [HomeToolKey]
+}
+
+/// Snapshot of everything one big card displays.
+private struct HomeCardKey: Equatable {
+    var card: String
+    var active = false
+    var weatherCode: Int?
+    var weatherTemp: Int?
+    var weatherWord: String?
+    var weatherSymbol: String?
+    var place = ""
+    var rainProb: Int?
+    /// Minute bucket: the inactive greeting card shows a
+    /// static clock; this refreshes it at most once a
+    /// minute (on the next body pass, e.g. swipe start)
+    /// instead of freezing at mount time.
+    var minute = 0
+    var unread = 0
+    var historyFailed = false
+    var history: [HomeStore.NotifyItem] = []
+    var android: HomeStore.AndroidState?
+    var channel = ""
+    var server: HomeStore.ServerState?
+    var serverOnline: Bool?
+    var networkText = ""
+}
+
 /// Native home screen: capsule + reminder on top, swipeable
 /// glass card, tools below — every tool opens a native page.
 /// No permanent card label strip: the card name appears briefly
@@ -15,6 +95,12 @@ struct HomeView: View {
     var onOpenSettings: () -> Void
 
     @State private var currentCard = 0
+    /// Pager-only spring: snappier than the shared layout
+    /// spring, so the settle spends fewer frames moving
+    /// two large glass surfaces.
+    private static let pagerSpring =
+        Animation.spring(response: 0.34,
+                         dampingFraction: 0.92)
     /// Ongoing tasks feed the top-left live capsule directly
     /// (no separate floating capsule on home).
     @ObservedObject private var ongoing = OngoingStore.shared
@@ -111,12 +197,12 @@ struct HomeView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: YangLayout.gap) {
-                header
+                PagerGate(key: headerKey) { header }
                 cardPager
                 if store.androidPaired == false {
-                    pairingRow
+                    PagerGate(key: 0) { pairingRow }
                 }
-                tools
+                PagerGate(key: toolsKey) { tools }
             }
             .padding(.horizontal, YangLayout.margin)
             .padding(.top, 4)
@@ -162,6 +248,7 @@ struct HomeView: View {
         }
         .onDisappear {
             store.homeVisible = false
+            store.homePaging = false
             // Never leave the page scroll locked or the label
             // up if a swipe is interrupted by navigation.
             isPaging = false
@@ -179,7 +266,7 @@ struct HomeView: View {
             // While swiping the drag owns pagePosition; only
             // programmatic changes (widget tap) animate it here.
             guard !isPaging else { return }
-            withAnimation(YangMotion.spring) {
+            withAnimation(Self.pagerSpring) {
                 pagePosition = CGFloat(index)
             }
         }
@@ -217,6 +304,63 @@ struct HomeView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             expandedCard = target
             if target == .greeting { loadDistrict() }
+        }
+    }
+
+    private var headerKey: HomeHeaderKey {
+        HomeHeaderKey(
+            text: capsuleText,
+            taskID: ongoing.top?.id,
+            taskRoute: ongoing.top?.route,
+            progress: ongoing.top?.progress,
+            taskCount: ongoing.tasks.count,
+            theme: themeModeRaw,
+            notificationsOn: store.notificationsOn,
+            nearest: nearestCard.rawValue,
+            paging: isPaging)
+    }
+
+    private var toolsKey: HomeToolsKey {
+        HomeToolsKey(
+            columns: store.navColumns,
+            tools: homeTools.map {
+                HomeToolKey(name: $0.name, symbol: $0.symbol,
+                            path: $0.path,
+                            description: $0.description)
+            })
+    }
+
+    private func cardKey(_ card: Card) -> HomeCardKey {
+        switch card {
+        case .greeting:
+            return HomeCardKey(
+                card: card.rawValue,
+                active: selectedCard == .greeting && !isPaging,
+                weatherCode: store.weather?.code,
+                weatherTemp: store.weather.map {
+                    Int($0.temp.rounded()) },
+                weatherWord: store.weather?.word,
+                weatherSymbol: store.weather?.symbol,
+                place: store.place,
+                rainProb: store.weather?.rainProbNext,
+                minute: Int(Date().timeIntervalSince1970 / 60))
+        case .notifications:
+            return HomeCardKey(
+                card: card.rawValue,
+                unread: store.unreadCount,
+                historyFailed: store.historyFailed,
+                history: Array(store.history.prefix(3)))
+        case .android:
+            return HomeCardKey(
+                card: card.rawValue,
+                android: store.android,
+                channel: lan.androidChannelText)
+        case .server:
+            return HomeCardKey(
+                card: card.rawValue,
+                server: store.server,
+                serverOnline: store.serverOnline,
+                networkText: networkText)
         }
     }
 
@@ -335,7 +479,10 @@ struct HomeView: View {
                     }
                 }
                 .yangGlassID("headerCapsule", in: headerGlass)
-                .animation(YangMotion.spring,
+                // No capsule spring mid-swipe: it would
+                // animate a glass surface while the cards
+                // are already moving (text still swaps).
+                .animation(isPaging ? nil : YangMotion.spring,
                            value: capsuleText)
                 .layoutPriority(0)
 
@@ -423,6 +570,7 @@ struct HomeView: View {
                     dragStartPosition = pagePosition
                     dragLockTranslation = value.translation
                     isPaging = true
+                    store.homePaging = true
                 }
                 guard dragIsHorizontal == true,
                       let start = dragStartPosition,
@@ -430,9 +578,12 @@ struct HomeView: View {
                       width > 0 else { return }
                 let delta = value.translation.width - lock.width
                 pagePosition = rubberBanded(start - delta / width)
-                let nearest = min(max(Int(pagePosition.rounded()), 0),
-                                  max(cards.count - 1, 0))
-                if nearest != currentCard { currentCard = nearest }
+                // currentCard flips only on landing (below):
+                // flipping it mid-drag fired the haptic,
+                // swapped the header capsule and started /
+                // stopped the greeting clock + WeatherFX
+                // in the middle of the swipe. The capsule
+                // still follows the swipe via nearestCard.
             }
             .onEnded { value in
                 defer {
@@ -449,11 +600,12 @@ struct HomeView: View {
                     - value.predictedEndTranslation.width / width
                 let target = min(max(Int(predicted.rounded()), 0),
                                  max(cards.count - 1, 0))
-                withAnimation(YangMotion.spring) {
+                withAnimation(Self.pagerSpring) {
                     pagePosition = CGFloat(target)
                 }
                 if target != currentCard { currentCard = target }
                 isPaging = false
+                store.homePaging = false
             }
     }
 
@@ -467,13 +619,15 @@ struct HomeView: View {
 
     @ViewBuilder
     private func cardView(_ card: Card) -> some View {
-        Group {
-        switch card {
-        case .greeting: greetingCard
-        case .notifications: notificationsCard
-        case .android: androidCard
-        case .server: serverCard
-        }
+        PagerGate(key: cardKey(card)) {
+            Group {
+            switch card {
+            case .greeting: greetingCard
+            case .notifications: notificationsCard
+            case .android: androidCard
+            case .server: serverCard
+            }
+            }
         }
         .contentShape(RoundedRectangle(cornerRadius: YangLayout.radiusHero))
         .onTapGesture {
@@ -485,6 +639,13 @@ struct HomeView: View {
         }
     }
 
+    /// Hero cards use non-interactive glass: interactive
+    /// Liquid Glass deforms/samples under the finger, and
+    /// two ~350x200 interactive surfaces sliding over the
+    /// gradient backdrop is the pager's main GPU cost.
+    /// The look at rest is unchanged; taps are handled by
+    /// cardView's onTapGesture. (Below iOS 26 this also
+    /// keeps the material+shadow surface static-shaped.)
     private func cardShell<Content: View>(
         interactive: Bool = false,
         @ViewBuilder content: () -> Content) -> some View {
@@ -498,8 +659,11 @@ struct HomeView: View {
 
     private var greetingCard: some View {
         // Off-screen neighbour in the pager: no rain canvas,
-        // no per-second clock redraws (5.2).
-        let active = selectedCard == .greeting
+        // no per-second clock redraws (5.2). Also paused
+        // while paging: a 10-24fps canvas + 1s clock under
+        // two moving glass cards is pure competition; both
+        // resume on landing.
+        let active = selectedCard == .greeting && !isPaging
         return ZStack {
             WeatherFX(code: store.weather?.code,
                       animated: active)
@@ -512,7 +676,7 @@ struct HomeView: View {
 
     @ViewBuilder
     private func greetingCardContent(active: Bool) -> some View {
-        cardShell(interactive: true) {
+        cardShell() {
             if active {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     greetingClock(context.date)
@@ -592,7 +756,7 @@ struct HomeView: View {
     }
 
     private var notificationsCard: some View {
-        cardShell(interactive: true) {
+        cardShell() {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("通知")
@@ -630,7 +794,7 @@ struct HomeView: View {
     /// 备用机卡: 屏幕 / 电池 / 网络 at a glance, tap for
     /// detail + remote control entry (2026-12-18).
     private var androidCard: some View {
-        cardShell(interactive: true) {
+        cardShell() {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Circle()
@@ -690,7 +854,7 @@ struct HomeView: View {
     }
 
     private var serverCard: some View {
-        cardShell(interactive: true) {
+        cardShell() {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Circle()
@@ -808,7 +972,8 @@ struct HomeView: View {
                     let selected = cards.firstIndex(
                         of: expandedSelection ?? card) ?? 0
                     if abs(index - selected) <= 1 {
-                        expandedSheet(item)
+                        expandedSheet(item,
+                                      active: index == selected)
                             .tag(item as Card?)
                     } else {
                         Color.clear
@@ -852,7 +1017,8 @@ struct HomeView: View {
     }
 
     @ViewBuilder
-    private func expandedSheet(_ card: Card) -> some View {
+    private func expandedSheet(_ card: Card,
+                               active: Bool = true) -> some View {
         if card == .notifications {
             // Bottom half-sheet first; swipe up expands to
             // full screen (large detent), swipe down closes.
@@ -876,24 +1042,19 @@ struct HomeView: View {
                 }.foregroundStyle(YangTheme.text)
                 switch card {
                 case .greeting:
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(Self.greeting(context.date))
-                                .foregroundStyle(YangTheme.secondary)
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text(Self.timeText(context.date))
-                                    .font(.system(size: 64, weight: .semibold, design: .rounded))
-                                    .monospacedDigit()
-                                Text(Self.secondsText(context.date))
-                                    .font(.title3).foregroundStyle(YangTheme.secondary)
-                            }.foregroundStyle(YangTheme.text)
-                            Text(Self.dateText(context.date))
-                                .foregroundStyle(YangTheme.secondary)
-                            dayProgress(context.date)
+                    // Neighbour sheet in the TabView: static
+                    // clock + weather (below), no 1s redraws
+                    // or canvas running off-screen.
+                    if active {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            expandedClock(context.date)
                         }
+                    } else {
+                        expandedClock(Date())
                     }
                     ZStack {
-                        WeatherFX(code: store.weather?.code)
+                        WeatherFX(code: store.weather?.code,
+                                  animated: active)
                             .clipShape(RoundedRectangle(
                                 cornerRadius: YangLayout.radiusCard,
                                 style: .continuous))
@@ -998,6 +1159,23 @@ struct HomeView: View {
             }
             .padding(22)
         }
+        }
+    }
+
+    private func expandedClock(_ now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(Self.greeting(now))
+                .foregroundStyle(YangTheme.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(Self.timeText(now))
+                    .font(.system(size: 64, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                Text(Self.secondsText(now))
+                    .font(.title3).foregroundStyle(YangTheme.secondary)
+            }.foregroundStyle(YangTheme.text)
+            Text(Self.dateText(now))
+                .foregroundStyle(YangTheme.secondary)
+            dayProgress(now)
         }
     }
 

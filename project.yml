@@ -30,6 +30,8 @@ targets:
         NSFaceIDUsageDescription: 用于验证身份后进入后台
         NSPhotoLibraryUsageDescription: 用于把手机相册自动备份到你的网盘，并清除已备份照片
         NSLocationWhenInUseUsageDescription: 用于天气和日落提醒
+        NSMicrophoneUsageDescription: 用于 YANG 键盘的语音输入
+        NSSpeechRecognitionUsageDescription: 用于把 YANG 键盘的语音转成文字
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSSupportsLiveActivities: true
@@ -42,11 +44,13 @@ targets:
     dependencies:
       - target: YangWidget
         embed: true
+      - target: YangKeyboard
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench
-        MARKETING_VERSION: "5.5"
-        CURRENT_PROJECT_VERSION: "505"
+        MARKETING_VERSION: "6.0"
+        CURRENT_PROJECT_VERSION: "600"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
@@ -78,8 +82,42 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench.widget
-        MARKETING_VERSION: "5.5"
-        CURRENT_PROJECT_VERSION: "505"
+        MARKETING_VERSION: "6.0"
+        CURRENT_PROJECT_VERSION: "600"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
+
+  YangKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - YangKeyboard
+      # Shared design tokens (YangTheme) with the app target.
+      - YangApp/Theme.swift
+    info:
+      path: YangKeyboard/Info.plist
+      properties:
+        CFBundleDisplayName: YANG键盘
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.keyboard-service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+          NSExtensionAttributes:
+            IsASCIICapable: false
+            PrefersRightToLeft: false
+            PrimaryLanguage: zh-Hans
+            RequestsOpenAccess: true
+    entitlements:
+      path: YangKeyboard/YangKeyboard.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yang.workbench.keyboard
+        MARKETING_VERSION: "6.0"
+        CURRENT_PROJECT_VERSION: "600"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        SKIP_INSTALL: "YES"

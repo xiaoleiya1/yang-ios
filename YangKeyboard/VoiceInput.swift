@@ -84,10 +84,8 @@ final class VoiceInput: ObservableObject {
         }
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        // 尽量端上识别，离线可用且不外传录音。
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
+        // 不强制端上识别：zh-CN 端上模型未下载时会直接
+        // 失败，联网识别成功率优先（与系统听写一致）。
         self.request = request
         let engine = AVAudioEngine()
         self.engine = engine
