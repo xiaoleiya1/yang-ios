@@ -86,15 +86,16 @@ final class KBSettings: ObservableObject {
         defaults = UserDefaults(suiteName: Self.suite) ?? .standard
         let h = defaults.double(forKey: "yang-kb-height")
         height = h >= 250 && h <= 390 ? h : 308
-        layout = KBLayout(
+        let savedLayout = KBLayout(
             rawValue: defaults.string(
                 forKey: "yang-kb-layout") ?? "") ?? .t9
+        layout = savedLayout
         let savedZh = KBLayout(
             rawValue: defaults.string(
                 forKey: "yang-kb-layout-zh") ?? "")
         lastChineseLayout = (savedZh != nil
             && savedZh != .english) ? savedZh!
-            : (layout != .english ? layout : .t9)
+            : (savedLayout != .english ? savedLayout : .t9)
     }
 
     static func sharedDefaults() -> UserDefaults {
