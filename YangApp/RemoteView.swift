@@ -875,36 +875,42 @@ private struct PairCodeSheet: View {
 /// click, long press = right click, long-press-then-move =
 /// drag (button held), two fingers scroll, pinch zooms the
 /// picture. No touch/mouse toggle. Android keeps its native
-/// tap / swipe / long-press. Normal mode chrome is one
-/// info bar in its own blank strip under the status bar
-/// (在线 / 延迟 / 分辨率 / 帧率 + X disconnect, never over
-/// the picture: the fit picture is anchored to the bottom
-/// edge and all leftover blank collects above it, under
-/// the bar). Android controls live in the right rail,
-/// Windows controls in the right-edge slide-in panel.
-/// Fullscreen drops the bar and the status bar, the
-/// picture aspect-FILLs the whole display with no blank
-/// on any side, and controls slide in from the side edge.
+/// tap / swipe / long-press. The picture is always
+/// aspect-FIT, never stretched and never cropped: the
+/// whole desktop stays visible (taskbar included) and
+/// touches an edge on at least one axis. Normal mode
+/// chrome is one info bar in its own strip under the
+/// status bar (在线 / 延迟 / 分辨率 / 帧率 + X disconnect,
+/// never over the picture); the picture centres in the
+/// area below it on a dark backdrop, so any letterbox
+/// reads as part of the viewer, not page background.
+/// Android controls live in the right rail, Windows
+/// controls in a right-edge slide-in icon rail.
+/// Fullscreen drops the bar and the status bar and fits
+/// the picture to the whole physical display.
 /// The keyboard button expands a modifier row
 /// (esc/shift/ctrl/alt/del/tab) above the system keyboard;
 /// shift/ctrl/alt are sticky and combine with the next key.
-/// Rotating the phone asks the controlled Windows machine to
-/// switch its display resolution to match the orientation
-/// (portrait 768x1024, landscape 1024x768, by screen ratio
-/// clamped to 3:4...4:3). Coordinates sent to the device are
+/// Rotating the phone asks the controlled Windows machine
+/// to switch its display resolution to the picture area's
+/// aspect (long edge 1024, ratio clamped to phone-like
+/// 0.45...2.2), so the desktop itself adapts to portrait /
+/// landscape instead of letterboxing a 16:9 frame; if the
+/// controlled end refuses the mode, aspect-fit still shows
+/// the whole frame. Coordinates sent to the device are
 /// normalized 0...1 against the picture, zoom or not.
 private struct RemoteViewer: View {
     @ObservedObject var session: RemoteSession
     var toast: ToastCenter
 
     @State private var showSideChrome = false
-    /// Fullscreen: picture aspect-FILLs the whole
-    /// physical display (centred crop, no top/bottom
-    /// blank), status bar hidden, controls collected
-    /// to the side edge (tap/swipe the handle to slide
-    /// them in, swipe back / timeout to collect).
-    /// Normal mode aspect-FITs below the status bar,
-    /// anchored low, whole picture, never cropped.
+    /// Fullscreen: picture aspect-FITs the whole
+    /// physical display (whole desktop, no crop, no
+    /// stretch), status bar + home indicator hidden,
+    /// controls collected to the side edge (tap/swipe
+    /// the handle to slide them in, swipe back /
+    /// timeout to collect). Normal mode fits below the
+    /// info-bar strip, centred in the remaining area.
     @State private var isFullscreen = false
     @State private var wakeSentFor: String?
     @State private var sideChromeHideTask: Task<Void, Never>?
@@ -953,6 +959,8 @@ private struct RemoteViewer: View {
     @State private var viewportSize: CGSize = .zero
     @State private var fittedRectState: CGRect = .zero
     @State private var lastDisplayKey: String?
+    @State private var lastDisplayAspect: CGFloat?
+    @State private var displayRequestTask: Task<Void, Never>?
 
     private var device: RemoteSession.Device? { session.connected }
     private var isAndroid: Bool { device?.kind == "android" }
@@ -964,22 +972,33 @@ private struct RemoteViewer: View {
         }?.kind == "android"
     }
 
+    /// Viewer backdrop: near-black blue-gray in both
+    /// appearances. The letterbox, the info-bar strip
+    /// and the connecting state all sit on it, so the
+    /// pale page background never frames the picture
+    /// (and the white connecting text stays readable).
+    private var remoteBackdrop: Color {
+        Color(red: 0.04, green: 0.06, blue: 0.08)
+    }
+
     var body: some View {
         ZStack {
+            remoteBackdrop
+                .ignoresSafeArea()
             // Picture hard left; the narrow icon rail on
             // the right is the Android control strip
             // instead of dead black bar. In fullscreen the
             // rail collects to the edge and the picture
-            // fills the display.
+            // fits the whole display.
             HStack(spacing: isFullscreen ? 0 : 6) {
                 // Only the picture ignores the container
                 // safe area: bottom edge in normal mode
-                // (the old bottom blank moves to the top
-                // strip, where the info bar lives),
-                // every edge in fullscreen so the fill
-                // reaches the physical display. Chrome /
-                // rail keep the safe area, so no control
-                // sits under the island or home indicator.
+                // (centred below the info-bar strip, the
+                // letterbox split evenly), every edge in
+                // fullscreen so the fit reaches the
+                // physical display. Chrome / rail keep
+                // the safe area, so no control sits under
+                // the island or home indicator.
                 // `.container` only, never `.keyboard`:
                 // with the keyboard up the picture refits
                 // above it instead of hiding behind it.
@@ -1025,21 +1044,22 @@ private struct RemoteViewer: View {
         .onChange(of: isFullscreen) { fullscreen in
             // The shell hides the status bar from this;
             // zoom resets so a stale offset can never
-            // leave a blank edge in the fullscreen fill
-            // (or an off-centre picture back in fit).
+            // leave the picture off-centre in either fit.
             RemoteFullscreenState.shared.isFullscreen =
                 fullscreen
             zoomScale = 1
             zoomOffset = .zero
             // The picture area changed height (info bar
-            // strip in/out): re-ask Windows for a matching
-            // resolution instead of waiting for a rotation.
-            lastDisplayKey = nil
+            // strip in/out): re-check the Windows
+            // resolution, but requestDisplay ignores
+            // small aspect changes, so toggling
+            // fullscreen does not churn the desktop size.
             requestDisplay(size: viewportSize)
         }
         .onDisappear {
             RemoteFullscreenState.shared.isFullscreen = false
             sideChromeHideTask?.cancel()
+            displayRequestTask?.cancel()
             // Never leave the Windows button held down
             // because the viewer went away mid-drag.
             if mouseDown {
@@ -1082,6 +1102,7 @@ private struct RemoteViewer: View {
             zoomOffset = .zero
             cursorPos = (0.5, 0.5)
             lastDisplayKey = nil
+            lastDisplayAspect = nil
             requestDisplay(size: viewportSize)
         }
         .task(id: slowHintKey) {
@@ -1132,54 +1153,47 @@ private struct RemoteViewer: View {
                     radius: 8, y: 2)
     }
 
-    /// Height of the dedicated blank strip under the
-    /// status bar that holds the info bar. The fit
-    /// picture never enters it (fittedRect reserves it),
-    /// so the bar never overlaps the picture; the
-    /// leftover blank that used to sit at the bottom is
-    /// all up here instead.
-    private static let topBarHeight: CGFloat = 48
+    /// Height of the dedicated strip under the status
+    /// bar that holds the info bar. The fit picture
+    /// never enters it (fittedRect reserves it), so the
+    /// bar never overlaps the picture.
+    private static let topBarHeight: CGFloat = 44
 
     /// The one top info bar: ● 在线/连接中 · 延迟 · 分辨率
-    /// · 帧率 on the left, red X disconnect at the right.
-    /// Placeholders keep the width stable before the
-    /// first ping/frame stats land. The strip itself is
-    /// a solid hit area, so touches on the blank never
-    /// fall through to the picture gesture.
+    /// · 帧率 · 通道 on the left, red X disconnect at the
+    /// right, flat on the dark backdrop (no white slab,
+    /// no shadow spilling onto the picture). Placeholders
+    /// keep the width stable before the first ping/frame
+    /// stats land. The strip itself is a solid hit area,
+    /// so touches on it never fall through to the
+    /// picture gesture.
     private var topInfoBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Circle()
                 .fill(session.frame == nil
                       ? Color.orange : Color.green)
                 .frame(width: 8, height: 8)
             Text(session.frame == nil ? "连接中" : "在线")
                 .font(.caption.weight(.semibold))
+                .fixedSize()
             infoItem(session.latencyMs.map {
-                "延迟 \(Int($0.rounded()))ms"
-            } ?? "延迟 --ms")
-            infoItem(resolutionText)
-            infoItem(session.fps.map { "\($0)fps" }
-                     ?? "--fps")
+                "· \(Int($0.rounded()))ms"
+            } ?? "· --ms")
+            infoItem("· " + resolutionText)
+            infoItem(session.fps.map { "· \($0)fps" }
+                     ?? "· --fps")
+            infoItem("· " + channelText)
             Spacer(minLength: 0)
             disconnectButton
         }
-        .foregroundStyle(remoteInk)
+        .foregroundStyle(Color.white.opacity(0.92))
         .padding(.leading, 14)
-        .padding(.trailing, 6)
+        .padding(.trailing, 5)
         .frame(height: Self.topBarHeight)
-        // Flat strip, no shadow: nothing of the bar may
-        // spill onto the picture below it.
-        .background(
-            ZStack {
-                Color.white.opacity(0.92)
-                LinearGradient(
-                    colors: [YangTheme.skyLight.opacity(0.20),
-                             YangTheme.mint.opacity(0.16)],
-                    startPoint: .leading, endPoint: .trailing)
-            }
+        .background(remoteBackdrop
             .overlay(alignment: .bottom) {
                 Rectangle()
-                    .fill(remoteInk.opacity(0.08))
+                    .fill(Color.white.opacity(0.08))
                     .frame(height: 0.5)
             })
         .contentShape(Rectangle())
@@ -1190,7 +1204,7 @@ private struct RemoteViewer: View {
     private func infoItem(_ text: String) -> some View {
         Text(text)
             .font(.caption)
-            .foregroundStyle(remoteInk.opacity(0.7))
+            .foregroundStyle(Color.white.opacity(0.62))
             .monospacedDigit()
             .lineLimit(1)
             .fixedSize()
@@ -1215,16 +1229,17 @@ private struct RemoteViewer: View {
     /// relay, still fully controllable. The session mode
     /// is the truth while connected; before that the
     /// Bonjour presence predicts the auto choice.
+    /// Short form for the top bar (the long form would
+    /// push the disconnect X off a portrait screen
+    /// alongside latency / resolution / fps).
     private var channelText: String {
         if connectingIsAndroid {
-            if device != nil {
-                return session.mode == .lan
-                    ? "ADB直连 · 同局域网" : "无障碍 · 中继"
-            }
-            return LANManager.shared.androidChannelText
+            let lan = device != nil
+                ? session.mode == .lan
+                : LANManager.shared.androidOnLAN
+            return lan ? "ADB直连" : "无障碍"
         }
-        return session.mode == .lan
-            ? "局域网直连" : "中继"
+        return session.mode == .lan ? "局域网" : "中继"
     }
 
     /// Red double-circle disconnect, top-right.
@@ -1254,7 +1269,9 @@ private struct RemoteViewer: View {
 
     /// Fullscreen chrome: a slim right-edge handle; tap or
     /// swipe it left and the icon rail slides in, swipe
-    /// it right (or wait) and it collects again.
+    /// it right (or wait) and it collects again. The rail
+    /// is only as tall as its buttons, centred on the
+    /// side edge -- never a full-height bar.
     private var fullscreenChrome: some View {
         GeometryReader { geo in
             ZStack(alignment: .trailing) {
@@ -1262,15 +1279,14 @@ private struct RemoteViewer: View {
                     Group {
                         if connectingIsAndroid {
                             androidRail.frame(width: 48)
-                                .padding(.vertical, 12)
                         } else {
-                            sidePanel
+                            windowsRail
                         }
                     }
                     .frame(maxWidth: .infinity,
                            maxHeight: .infinity,
                            alignment: .trailing)
-                    .padding(.trailing, 6)
+                    .padding(.trailing, 8)
                     .transition(.move(edge: .trailing)
                         .combined(with: .opacity))
                     .simultaneousGesture(
@@ -1356,11 +1372,21 @@ private struct RemoteViewer: View {
         }
     }
 
+    /// Zoom pan limits against the picture *area*, not
+    /// the fitted rect: a zoomed letterboxed picture may
+    /// grow into the letterbox and fill the screen, but
+    /// never pans so far that a blank edge enters the
+    /// area on an axis the zoomed picture covers. On an
+    /// axis it does not cover yet, it stays centred.
     private func clampedOffset(
         _ offset: CGSize, scale: CGFloat, fitted: CGRect
     ) -> CGSize {
-        let maxX = max(0, (scale - 1) * fitted.width / 2)
-        let maxY = max(0, (scale - 1) * fitted.height / 2)
+        let area = viewportSize == .zero
+            ? fitted : pictureArea(in: viewportSize)
+        let maxX = max(
+            0, (scale * fitted.width - area.width) / 2)
+        let maxY = max(
+            0, (scale * fitted.height - area.height) / 2)
         return CGSize(
             width: min(maxX, max(-maxX, offset.width)),
             height: min(maxY, max(-maxY, offset.height)))
@@ -1671,28 +1697,30 @@ private struct RemoteViewer: View {
 
     // MARK: - Fullscreen side chrome
 
-    /// Nothing over the picture but the capsules and a slim
-    /// edge handle; tapping it or swiping it left slides the
-    /// panel out from the side. The handle's *touch* area is
-    /// far larger than the visible pill (48x140) so taps land
-    /// on it, not the picture gesture.
+    /// Nothing over the picture but the icon rail and a
+    /// slim edge handle; tapping it or swiping it left
+    /// slides the rail out from the side. Rail and handle
+    /// sit centred on the side edge (aligned with the
+    /// centred picture in both orientations), the rail
+    /// only as tall as its buttons. The handle's *touch*
+    /// area is far larger than the visible pill (40x120)
+    /// so taps land on it, not the picture gesture.
     private var sideChrome: some View {
         GeometryReader { geo in
-            ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .trailing) {
                 if showSideChrome {
-                    // Compact capsule: only as tall as its
-                    // buttons, gathered in the upper-middle
-                    // of the side -- never a full-height bar.
-                    sidePanel
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                        .padding(.top, geo.size.height * 0.16)
+                    windowsRail
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity,
+                               alignment: .trailing)
+                        .padding(.trailing, 8)
                         .transition(.move(edge: .trailing)
                             .combined(with: .opacity))
                 } else {
                     sideHandle
-                        .frame(maxWidth: .infinity, maxHeight: .infinity,
-                               alignment: .topTrailing)
-                        .padding(.top, geo.size.height * 0.18)
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity,
+                               alignment: .trailing)
                         .transition(.opacity)
                 }
             }
@@ -1704,10 +1732,15 @@ private struct RemoteViewer: View {
         Button {
             revealSideChrome()
         } label: {
-            remoteGlass(Capsule(style: .continuous))
-                .frame(width: 5, height: 48)
-                .frame(width: 48, height: 140, alignment: .trailing)
-                .padding(.trailing, 3)
+            Image(systemName: "chevron.left")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(remoteInk.opacity(0.75))
+                .frame(width: 18, height: 56)
+                .background(remoteGlass(
+                    Capsule(style: .continuous)))
+                .frame(width: 40, height: 120,
+                       alignment: .trailing)
+                .padding(.trailing, 2)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1723,108 +1756,54 @@ private struct RemoteViewer: View {
                 })
     }
 
-    /// Device name / stats and the few actions gestures and
-    /// the top capsule don't cover. The whole panel is one
-    /// solid hit area, so no touch on it can fall through to
-    /// the picture gesture and be forwarded.
-    private var sidePanel: some View {
-        VStack(spacing: 6) {
-            VStack(alignment: .trailing, spacing: 1) {
-                Text(device.map {
-                        DeviceName.pretty($0.name) }
-                     ?? session.connectingName
-                     ?? "远程控制")
-                    .font(.footnote.weight(.semibold))
-                    .lineLimit(1)
-                Text(channelText
-                     + (session.statsText.isEmpty
-                        ? "" : " · " + session.statsText))
-                    .font(.caption2)
-                    .foregroundStyle(remoteInk.opacity(0.6))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(remoteInk)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.horizontal, 4)
-            // Android back/home/recents/unlock live in the
-            // right rail; the panel repeats them for
-            // fullscreen, where the rail collects.
-            if isAndroid {
-                if viewOnly {
-                    // 观看模式： picture + zoom only, every
-                    // control entry hidden until ADB pairing
-                    // grants control.
-                    Text("观看模式 · 无控制权限")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
-                    chromeButton("wrench.and.screwdriver", "打开 ADB 配对") {
-                        showADBGuide = true
-                    }
-                } else {
-                    chromeButton("chevron.left", "返回") { session.global("back"); scheduleSideChromeHide() }
-                    chromeButton("house", "主页") { session.global("home"); scheduleSideChromeHide() }
-                    chromeButton("square", "最近任务") { session.global("recents"); scheduleSideChromeHide() }
-                    chromeButton("lock.open", "解锁") { unlockAndroid(); scheduleSideChromeHide() }
-                    chromeButton(showKeyboard ? "keyboard.chevron.compact.down" : "keyboard", showKeyboard ? "收起键盘" : "键盘直输") {
-                        showKeyboard.toggle()
-                        focusKeyboardSoon()
-                        hideSideChrome()
-                    }
+    /// Windows icon rail, same shape as the Android rail:
+    /// pure-icon glass circles, no text, no device name /
+    /// stats (the top bar already carries those, and in
+    /// fullscreen they are not worth covering the desktop
+    /// for). Fullscreen toggle first, then zoom, keyboard,
+    /// Windows key; disconnect only in fullscreen, where
+    /// the top bar's X is gone. Swipe right collects it.
+    private var windowsRail: some View {
+        VStack(spacing: 10) {
+            railButton(isFullscreen
+                       ? "arrow.down.right.and.arrow.up.left"
+                       : "arrow.up.left.and.arrow.down.right",
+                       isFullscreen ? "退出全屏" : "全屏") {
+                withAnimation(YangMotion.spring) {
+                    isFullscreen.toggle()
                 }
-                chromeButton(zoomScale > 1.01 ? "magnifyingglass.circle.fill" : "magnifyingglass", zoomScale > 1.01 ? "还原画面" : "放大画面") { toggleZoom(); scheduleSideChromeHide() }
-            } else {
-                // Windows controls live here (slide-in from
-                // the side edge) so the top stays a single
-                // info bar with nothing over the picture.
-                chromeButton(zoomScale > 1.01 ? "magnifyingglass.circle.fill" : "magnifyingglass", zoomScale > 1.01 ? "还原画面" : "放大画面") { toggleZoom(); scheduleSideChromeHide() }
-                windowsKeyButton
-                chromeButton(showKeyboard ? "keyboard.chevron.compact.down" : "keyboard", showKeyboard ? "收起键盘" : "键盘") {
-                    withAnimation(YangMotion.spring) {
-                        showKeyboard.toggle()
-                    }
-                    focusKeyboardSoon()
-                    hideSideChrome()
-                }
+                hideSideChrome()
             }
+            railButton(zoomScale > 1.01
+                       ? "magnifyingglass.circle.fill"
+                       : "magnifyingglass",
+                       zoomScale > 1.01 ? "还原画面" : "放大画面") {
+                toggleZoom()
+                scheduleSideChromeHide()
+            }
+            railButton(showKeyboard
+                       ? "keyboard.chevron.compact.down"
+                       : "keyboard",
+                       showKeyboard ? "收起键盘" : "键盘") {
+                withAnimation(YangMotion.spring) {
+                    showKeyboard.toggle()
+                }
+                focusKeyboardSoon()
+                hideSideChrome()
+            }
+            windowsKeyButton
             if isFullscreen {
-                chromeButton(
-                    "arrow.down.right.and.arrow.up.left",
-                    "退出全屏") {
-                    withAnimation(YangMotion.spring) {
-                        isFullscreen = false
-                    }
-                    hideSideChrome()
+                railButton("xmark", "断开", tint: .red) {
+                    sideChromeHideTask?.cancel()
+                    showSideChrome = false
+                    showKeyboard = false
+                    keyboardFocused = false
+                    isFullscreen = false
+                    session.disconnectViewer()
                 }
-            } else if !isAndroid {
-                chromeButton(
-                    "arrow.up.left.and.arrow.down.right",
-                    "全屏") {
-                    withAnimation(YangMotion.spring) {
-                        isFullscreen = true
-                    }
-                    hideSideChrome()
-                }
-            }
-            chromeButton("xmark", "断开", tint: .red) {
-                sideChromeHideTask?.cancel()
-                showSideChrome = false
-                showKeyboard = false
-                keyboardFocused = false
-                isFullscreen = false
-                session.disconnectViewer()
+                .padding(.top, 6)
             }
         }
-        .padding(8)
-        .frame(width: 152)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(remoteGlass(RoundedRectangle(
-            cornerRadius: 20, style: .continuous)))
-        .contentShape(RoundedRectangle(cornerRadius: 20,
-                                       style: .continuous))
-        .padding(.trailing, 8)
-        // Touching the panel (not a button) keeps it up a
-        // little longer instead of forwarding the tap.
-        .onTapGesture { scheduleSideChromeHide() }
         .simultaneousGesture(
             DragGesture(minimumDistance: 24)
                 .onEnded { value in
@@ -1836,50 +1815,26 @@ private struct RemoteViewer: View {
                 })
     }
 
-    /// Windows key row for the side panel, same shape as
-    /// chromeButton but with the drawn 2x2 grid glyph.
+    /// Windows key, same glass circle as the other rail
+    /// buttons but with the drawn 2x2 grid glyph (not the
+    /// word "Win", not an SF symbol).
     private var windowsKeyButton: some View {
         Button {
             YangAPI.haptic()
             sendKey("Win")
             scheduleSideChromeHide()
         } label: {
-            HStack(spacing: 6) {
-                WindowsGridIcon()
-                    .fill(remoteInk)
-                    .frame(width: 14, height: 14)
-                Text("Windows 键")
-                    .font(.subheadline.weight(.medium))
-            }
-            .foregroundStyle(remoteInk)
-            .frame(maxWidth: .infinity, minHeight: 40)
-            .contentShape(Capsule())
-            .background(remoteInk.opacity(0.06), in: Capsule())
+            WindowsGridIcon()
+                .fill(remoteInk)
+                .frame(width: 17, height: 17)
+                .frame(width: 44, height: 44)
+                .background(remoteGlass(Circle()))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .disabled(device == nil)
         .opacity(device == nil ? 0.4 : 1)
         .accessibilityLabel("Windows 键")
-    }
-
-    private func chromeButton(
-        _ symbol: String, _ title: String,
-        tint: Color? = nil,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: symbol)
-                    .font(.system(size: 14, weight: .semibold))
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-            }
-            .foregroundStyle(tint == nil ? remoteInk : Color.red)
-            .frame(maxWidth: .infinity, minHeight: 40)
-            .contentShape(Capsule())
-            .background(remoteInk.opacity(0.06), in: Capsule())
-        }
-        .buttonStyle(.plain)
     }
 
     private func revealSideChrome() {
@@ -1919,10 +1874,9 @@ private struct RemoteViewer: View {
             let rect = fittedRect(in: geo.size)
             let display = displayRect(fitted: rect)
             ZStack {
-                // No black bars: in normal mode the page
-                // backdrop shows in the top blank where
-                // the fit picture does not reach; in
-                // fullscreen the fill covers everything.
+                // Letterbox is the viewer's dark backdrop
+                // (painted by the body), split evenly
+                // around the centred fit picture.
                 Color.clear
                 if let frame = session.frame {
                     Image(uiImage: frame)
@@ -2001,6 +1955,30 @@ private struct RemoteViewer: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    /// Area the picture may occupy inside the screen
+    /// geometry: the whole size in fullscreen (physical
+    /// display, safe area ignored), else the area below
+    /// the info-bar strip, so the bar never overlaps the
+    /// picture. Shared by fittedRect and requestDisplay
+    /// so the requested Windows resolution matches the
+    /// area the picture actually gets.
+    private func pictureArea(in size: CGSize) -> CGRect {
+        if isFullscreen {
+            return CGRect(origin: .zero, size: size)
+        }
+        return CGRect(
+            x: 0, y: Self.topBarHeight,
+            width: size.width,
+            height: max(1, size.height - Self.topBarHeight))
+    }
+
+    /// Aspect-FIT in both modes: whole picture, correct
+    /// ratio, never stretched, never cropped, centred in
+    /// the picture area and touching it on at least one
+    /// axis. (The old fullscreen aspect-FILL cropped the
+    /// desktop's edges -- taskbar included -- and the old
+    /// normal mode anchored the picture to the bottom
+    /// under one huge top blank.)
     private func fittedRect(in size: CGSize) -> CGRect {
         let imageSize = session.frame?.size
             ?? CGSize(width: device?.screenW ?? 1280,
@@ -2009,41 +1987,15 @@ private struct RemoteViewer: View {
               size.width > 0, size.height > 0 else {
             return CGRect(origin: .zero, size: size)
         }
-        if isFullscreen {
-            // Aspect-FILL, centred: the picture covers
-            // the whole display with no blank on any
-            // side; the overflow on the long axis is
-            // cropped symmetrically by `.clipped()`.
-            // `size` here is the physical display (the
-            // screen ignores the container safe area),
-            // minus the keyboard when it is up.
-            let scale = max(size.width / imageSize.width,
-                            size.height / imageSize.height)
-            let filled = CGSize(
-                width: imageSize.width * scale,
-                height: imageSize.height * scale)
-            return CGRect(
-                x: (size.width - filled.width) / 2,
-                y: (size.height - filled.height) / 2,
-                width: filled.width, height: filled.height)
-        }
-        // Normal mode: the info bar owns its own blank
-        // strip under the status bar, so the picture
-        // fits in the area below it -- never under the
-        // bar. Anchored low (aspect-fit, never cropped):
-        // the picture's bottom edge is the display's
-        // bottom edge, and every leftover blank collects
-        // at the top, in/above that strip, instead of
-        // sitting as a dead bar at the bottom.
-        let availableHeight = max(
-            1, size.height - Self.topBarHeight)
-        let scale = min(size.width / imageSize.width,
-                        availableHeight / imageSize.height)
+        let area = pictureArea(in: size)
+        let scale = min(area.width / imageSize.width,
+                        area.height / imageSize.height)
         let fitted = CGSize(width: imageSize.width * scale,
                             height: imageSize.height * scale)
-        return CGRect(x: (size.width - fitted.width) / 2,
-                      y: size.height - fitted.height,
-                      width: fitted.width, height: fitted.height)
+        return CGRect(
+            x: area.minX + (area.width - fitted.width) / 2,
+            y: area.minY + (area.height - fitted.height) / 2,
+            width: fitted.width, height: fitted.height)
     }
 
     private func displayRect(fitted: CGRect) -> CGRect {
@@ -2061,34 +2013,63 @@ private struct RemoteViewer: View {
          y: min(1, max(0, Double((point.y - rect.minY) / rect.height))))
     }
 
-    /// Ask a connected Windows machine to match this phone's
-    /// orientation: long edge 1024, ratio from the viewport
-    /// clamped to 3:4...4:3 (a tall phone gets exactly
-    /// 768x1024 portrait / 1024x768 landscape). Deduped per
-    /// device + size; re-sent on reconnect via lastDisplayKey
-    /// reset. Android's screen is its own: never sent.
+    /// Ask a connected Windows machine to match the
+    /// picture area's aspect, so the desktop itself
+    /// adapts to portrait / landscape instead of a 16:9
+    /// frame letterboxing on a tall phone: long edge
+    /// 1024, ratio clamped to phone-like 0.45...2.2
+    /// (the old 3:4...4:3 clamp still left big letterbox
+    /// bars in both orientations). If the controlled end
+    /// refuses the mode, aspect-fit still shows the whole
+    /// frame. Debounced (rotation reports intermediate
+    /// sizes), deduped per device + size, small aspect
+    /// changes ignored (fullscreen toggle must not churn
+    /// the desktop size), never sent while the keyboard
+    /// is up (its height would fake a squat aspect and
+    /// flip the resolution mid-typing; closing it
+    /// re-reports the true size). Re-sent on reconnect
+    /// via the lastDisplayKey reset. Android's screen is
+    /// its own: never sent.
     private func requestDisplay(size: CGSize) {
         guard let device, device.kind != "android",
+              !showKeyboard,
               size.width > 0, size.height > 0 else { return }
-        let portrait = size.height >= size.width
-        let aspect = size.width / size.height
+        let area = pictureArea(in: size)
+        let aspect = min(max(area.width / area.height,
+                             0.45), 2.2)
+        // 15% band: entering/leaving fullscreen changes
+        // the area aspect by ~12-14% in portrait, and
+        // that must not churn the desktop size; a real
+        // rotation changes it several-fold.
+        if let last = lastDisplayAspect,
+           abs(aspect - last) / last < 0.15 {
+            return
+        }
+        let portrait = aspect < 1
         let width: Int
         let height: Int
         if portrait {
-            let clamped = min(max(aspect, 0.75), 1.0)
             height = 1024
-            width = Int((1024 * clamped / 2).rounded()) * 2
+            width = Int((1024 * aspect / 2).rounded()) * 2
         } else {
-            let clamped = min(max(aspect, 1.0), 4.0 / 3.0)
             width = 1024
-            height = Int((1024 / clamped / 2).rounded()) * 2
+            height = Int((1024 / aspect / 2).rounded()) * 2
         }
         let key = "\(device.id)-\(width)x\(height)"
         guard key != lastDisplayKey else { return }
-        lastDisplayKey = key
-        session.requestDisplaySize(
-            width: width, height: height,
-            orientation: portrait ? "portrait" : "landscape")
+        displayRequestTask?.cancel()
+        displayRequestTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            lastDisplayKey = key
+            lastDisplayAspect = aspect
+            session.requestDisplaySize(
+                width: width, height: height,
+                orientation: portrait
+                    ? "portrait" : "landscape")
+            YangAPI.diag("remote_display_request",
+                         "\(width)x\(height)")
+        }
     }
 
     private func gestureCallbacks(
@@ -2292,14 +2273,13 @@ private struct RemoteViewer: View {
         let point = CGPoint(
             x: display.minX + cursorPos.x * display.width,
             y: display.minY + cursorPos.y * display.height)
-        // Keep the pointer inside the *visible* part:
-        // in fullscreen fill the fitted rect extends
-        // past the display, so its own edges are
-        // off-screen and would never trigger the pan.
-        let viewport = CGRect(origin: .zero,
-                              size: viewportSize)
-        let visible = viewport.isEmpty
-            ? fitted : fitted.intersection(viewport)
+        // Keep the pointer inside the picture area
+        // (below the info bar, or the whole display in
+        // fullscreen): the zoomed picture may extend
+        // into the letterbox, so the fitted rect's own
+        // edges are not the visible bounds.
+        let visible = viewportSize == .zero
+            ? fitted : pictureArea(in: viewportSize)
         guard !visible.isNull, !visible.isEmpty else { return }
         var shift = CGSize.zero
         let inset: CGFloat = 48
