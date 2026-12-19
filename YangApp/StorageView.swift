@@ -1088,17 +1088,9 @@ private struct StorageViewer: View {
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
 
-    /// Downloads get their own session: YangAPI's 20s request
-    /// timeout is right for JSON, wrong for a big original
-    /// trickling in over the LAN or through the server.
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 600
-        return URLSession(configuration: config)
-    }()
+    private static var session: URLSession {
+        YangNet.downloadSession
+    }
 
     var body: some View {
         ZStack {

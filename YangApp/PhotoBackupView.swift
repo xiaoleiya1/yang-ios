@@ -393,7 +393,7 @@ final class PhotoBackupManager: ObservableObject {
                              forHTTPHeaderField: "Content-Type")
             }
             req.httpBody = body
-            let (respData, response) = try await URLSession.shared
+            let (respData, response) = try await YangNet.session
                 .data(for: req)
             guard (response as? HTTPURLResponse)?.statusCode == 200
             else {

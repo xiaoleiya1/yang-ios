@@ -102,12 +102,9 @@ struct Provider: AppIntentTimelineProvider {
         // the embedded read-only widget key.
         let token = UserDefaults(suiteName: "group.com.yang.workbench")?
             .string(forKey: "yang-device-token") ?? WidgetKey.token
-        var request = URLRequest(url: URL(
-            string: "https://113.44.75.227/api/push/history")!)
-        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 4
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        URLSession.shared.dataTask(with: request) { data, response, _ in
+        let request = YangNet.request("/api/push/history",
+                                      token: token, timeout: 4)
+        YangNet.session.dataTask(with: request) { data, response, _ in
             var items: [NotifyItem] = []
             var total = 0
             var failed = true
@@ -159,7 +156,7 @@ struct Provider: AppIntentTimelineProvider {
             group.enter()
             var request = URLRequest(url: url)
             request.timeoutInterval = 3
-            URLSession.shared.dataTask(with: request) { data, response, _ in
+            YangNet.session.dataTask(with: request) { data, response, _ in
                 defer { group.leave() }
                 guard let data, data.count <= 512 * 1024,
                       (response as? HTTPURLResponse)?.statusCode == 200,

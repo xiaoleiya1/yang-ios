@@ -21,7 +21,7 @@ import UIKit
 ///   valid token exists. Approving a pairing code likewise
 ///   always runs Face ID first.
 enum YangAPI {
-    static let base = URL(string: "https://113.44.75.227")!
+    static let base = YangNet.base
     static let tokenKey = "yang-device-token"
     static let faceMatchedKey = "yang-face-matched"
     static let faceLoginKey = "yang-face-login-enabled"
@@ -60,201 +60,89 @@ enum YangAPI {
             .set(token, forKey: tokenKey)
     }
 
-    struct APIError: LocalizedError {
-        var message: String
-        var status: Int = 0
-        var errorDescription: String? { message }
-    }
+    typealias APIError = YangNet.Error
+    static var session: URLSession { YangNet.session }
 
-    static let session: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 20
-        return URLSession(configuration: config)
-    }()
-
-    static func url(_ path: String) -> URL {
-        // Paths are written like "/api/settings" or
-        // "/tools/drive/api/list?parent=root"; keep query intact.
-        if let url = URL(string: path, relativeTo: base) {
-            return url.absoluteURL
-        }
-        // Unescaped characters (spaces, CJK in a query) must
-        // not crash the app on the force unwrap.
-        var allowed = CharacterSet.urlPathAllowed
-        allowed.insert(charactersIn: "?&=+%")
-        let encoded = path.addingPercentEncoding(
-            withAllowedCharacters: allowed) ?? path
-        return URL(string: encoded, relativeTo: base)?.absoluteURL
-            ?? base
-    }
+    static func url(_ path: String) -> URL { YangNet.url(path) }
 
     static func request(_ path: String, method: String = "GET",
                         body: [String: Any]? = nil,
                         authorized: Bool = false) -> URLRequest {
-        var request = URLRequest(url: url(path))
-        request.httpMethod = method
-        // Server state must never come from a local cache,
-        // whichever session a call site happens to use
-        // (the admin API health sweep used URLSession.shared
-        // and could report a cached "正常").
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        let version = Bundle.main
-            .infoDictionary?["CFBundleShortVersionString"]
-            as? String ?? ""
-        request.setValue("YangApp/" + version,
-                         forHTTPHeaderField: "User-Agent")
-        // The iOS owner token rides on every request: backend,
-        // drive and settings endpoints accept nothing else, and
-        // public endpoints simply ignore it. (`authorized` stays
-        // as call-site documentation of intent.)
+        // Owner token rides on every request (public endpoints
+        // ignore it); `authorized` documents call-site intent.
         _ = authorized
-        if let deviceToken {
-            request.setValue("Bearer " + deviceToken,
-                             forHTTPHeaderField: "Authorization")
-        }
-        if let body {
-            request.setValue("application/json",
-                             forHTTPHeaderField: "Content-Type")
-            request.httpBody = try? JSONSerialization.data(
-                withJSONObject: body)
-        }
-        return request
+        return YangNet.request(path, method: method, body: body,
+                               token: deviceToken)
     }
 
-    /// Raw request; throws APIError with the server's `error` text.
-    /// Human message for a transport/status failure; every
-    /// screen shows this instead of raw codes.
     static func friendly(_ error: Error) -> String {
-        if let api = error as? APIError { return api.message }
-        if error is DecodingError {
-            return "服务器数据格式异常，请稍后重试"
-        }
-        if let url = error as? URLError {
-            switch url.code {
-            case .timedOut: return "网络超时，请稍后重试"
-            case .notConnectedToInternet, .networkConnectionLost:
-                return "网络已断开，恢复后重试"
-            case .cannotConnectToHost, .cannotFindHost:
-                return "连不上服务器，请稍后重试"
-            case .cancelled: return "已取消"
-            case .secureConnectionFailed,
-                 .serverCertificateUntrusted,
-                 .serverCertificateHasBadDate,
-                 .serverCertificateNotYetValid,
-                 .serverCertificateHasUnknownRoot:
-                return "安全连接失败，请检查网络后重试"
-            case .dataNotAllowed, .internationalRoamingOff:
-                return "当前网络不允许联网，请检查设置"
-            default: return "网络异常，请稍后重试"
-            }
-        }
-        return "操作失败，请稍后重试"
+        YangNet.friendly(error)
     }
-
-    /// In-flight GETs by URL (5.2): pollers and page
-    /// appearances routinely ask for the same endpoint in
-    /// the same second (capsule/history/settings/shares);
-    /// they now share one request instead of racing N.
-    private static let inflightLock = NSLock()
-    private static var inflight: [String: Task<Data, Error>] = [:]
 
     @discardableResult
-    static func data(_ request: URLRequest) async throws -> Data {
-        let isGET = (request.httpMethod ?? "GET") == "GET"
-        if isGET, let url = request.url?.absoluteString {
-            inflightLock.lock()
-            if let existing = inflight[url] {
-                inflightLock.unlock()
-                return try await existing.value
-            }
-            let task = Task.detached(priority: .userInitiated) {
-                try await perform(request)
-            }
-            inflight[url] = task
-            inflightLock.unlock()
-            defer {
-                inflightLock.lock()
-                if inflight[url] == task { inflight[url] = nil }
-                inflightLock.unlock()
-            }
-            return try await task.value
-        }
-        return try await perform(request)
-    }
-
-    private static func perform(
-        _ request: URLRequest) async throws -> Data {
-        // Idempotent GETs retry once on transport/5xx so a
-        // transient blip never surfaces as a scary error;
-        // writes never auto-retry here (callers own that).
-        let isGET = (request.httpMethod ?? "GET") == "GET"
-        var last: Error = APIError(message: "请求失败")
-        for attempt in 0..<(isGET ? 2 : 1) {
-            if attempt > 0 {
-                try? await Task.sleep(nanoseconds: 800_000_000)
-            }
-            do {
-                let (data, response) =
-                    try await session.data(for: request)
-                let status = (response as? HTTPURLResponse)?
-                    .statusCode ?? 0
-                if (200..<300).contains(status) { return data }
-                let object = (try? JSONSerialization
-                    .jsonObject(with: data)) as? [String: Any]
-                let server = object?["error"] as? String
-                let message: String
-                switch status {
-                case 401: message = "配对已失效，请重新配对"
-                case 403: message = server ?? "没有权限执行这个操作"
-                case 404: message = server ?? "内容不存在或已删除"
-                case 429: message = "操作太频繁，稍等一下再试"
-                case 500...599:
-                    message = "服务器忙，请稍后重试"
-                default:
-                    message = server ?? "请求失败，请稍后重试"
-                }
-                last = APIError(message: message, status: status)
-                if status < 500 { throw last }
-            } catch let error as APIError {
-                if error.status > 0 && error.status < 500 {
-                    throw error
-                }
-                last = error
-            } catch {
-                last = APIError(message: friendly(error))
-            }
-        }
-        throw last
+    static func data(_ request: URLRequest,
+                     cacheTTL: TimeInterval = 0,
+                     retry: Bool = true) async throws -> Data {
+        try await YangNet.data(request, cacheTTL: cacheTTL,
+                               retry: retry)
     }
 
     static func json(_ path: String, method: String = "GET",
                      body: [String: Any]? = nil,
-                     authorized: Bool = false) async throws -> [String: Any] {
-        let data = try await data(request(path, method: method,
-                                          body: body,
-                                          authorized: authorized))
-        // Parse off the caller's actor (usually main):
-        // big payloads (history, honor sync, sales) used
-        // to hitch scrolling while they decoded.
-        return await Task.detached(priority: .userInitiated) {
-            ((try? JSONSerialization.jsonObject(with: data))
-                as? [String: Any]) ?? [:]
-        }.value
+                     authorized: Bool = false,
+                     cacheTTL: TimeInterval = 0)
+        async throws -> [String: Any] {
+        try await YangNet.json(
+            request(path, method: method, body: body,
+                    authorized: authorized),
+            cacheTTL: cacheTTL)
     }
 
     static func decode<T: Decodable>(
         _ type: T.Type, _ path: String, method: String = "GET",
         body: [String: Any]? = nil,
-        authorized: Bool = false) async throws -> T {
-        let data = try await data(request(path, method: method,
-                                          body: body,
-                                          authorized: authorized))
-        return try await Task.detached(priority: .userInitiated) {
-            try JSONDecoder().decode(T.self, from: data)
-        }.value
+        authorized: Bool = false,
+        cacheTTL: TimeInterval = 0) async throws -> T {
+        try await YangNet.decode(
+            type,
+            request(path, method: method, body: body,
+                    authorized: authorized),
+            cacheTTL: cacheTTL)
+    }
+
+    // MARK: - Aggregate bootstrap (7.0, optional server side)
+
+    /// /api/bootstrap may not exist yet (server refactor is
+    /// parallel): probe once per launch with a short timeout,
+    /// remember a 404 for the session, and always fall back
+    /// to the per-endpoint fetches. Expected shape when live:
+    /// {capsule:{...}, settings:{...}, history:{items:[...]},
+    ///  devices:{android_paired:...}} — any missing section
+    /// simply falls back for that section.
+    private static var bootstrapUnavailable = false
+
+    static func bootstrap() async -> [String: Any]? {
+        guard !bootstrapUnavailable else { return nil }
+        var probe = request("/api/bootstrap", authorized: true)
+        probe.timeoutInterval = 4
+        do {
+            let object = try await YangNet.json(probe)
+            let known = ["capsule", "settings", "history",
+                         "devices"]
+            guard known.contains(where: { object[$0] != nil })
+            else {
+                bootstrapUnavailable = true
+                return nil
+            }
+            return object
+        } catch let error as APIError {
+            if error.status == 404 || error.status == 401 {
+                bootstrapUnavailable = true
+            }
+            return nil
+        } catch {
+            return nil
+        }
     }
 
     // MARK: - Owner token
@@ -805,7 +693,7 @@ enum YangImageCache {
             } else {
                 var request = URLRequest(url: url)
                 request.timeoutInterval = 15
-                data = try? await URLSession.shared
+                data = try? await YangNet.session
                     .data(for: request).0
             }
             guard let data,

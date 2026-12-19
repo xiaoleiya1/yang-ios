@@ -372,7 +372,7 @@ struct HomeView: View {
                 Image(systemName: "iphone.gen3.radiowaves.left.and.right")
                     .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(YangTheme.accent)
-                Text("安卓未配对 · 点按去远程页输码配对")
+                Text("安卓未配对")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(YangTheme.text)
                 Spacer(minLength: 0)
@@ -1844,9 +1844,6 @@ struct NotificationsView: View {
                                  : "暂无通知")
                                 .font(.subheadline)
                                 .foregroundStyle(YangTheme.secondary)
-                            Text("左右滑动切换分类")
-                                .font(.caption)
-                                .foregroundStyle(YangTheme.secondary)
                             Spacer(minLength: 120)
                         }
                         .frame(maxWidth: .infinity)
@@ -1869,6 +1866,40 @@ struct NotificationsView: View {
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                // 快捷动作 (7.0): 长按复制/分享/
+                                // 发到安卓剪贴板，不用先打开。
+                                .contextMenu {
+                                    Button {
+                                        UIPasteboard.general.string =
+                                            item.message
+                                        store.showTransient("已复制")
+                                    } label: {
+                                        Label("复制内容",
+                                              systemImage: "doc.on.doc")
+                                    }
+                                    ShareLink(item: item.message) {
+                                        Label("分享",
+                                              systemImage: "square.and.arrow.up")
+                                    }
+                                    Button {
+                                        Task {
+                                            do {
+                                                _ = try await AgentControl.send(
+                                                    ["type": "clipboard_set",
+                                                     "text": item.message])
+                                                store.showTransient(
+                                                    "已发到安卓剪贴板")
+                                            } catch {
+                                                store.showTransient(
+                                                    "发送失败："
+                                                    + YangAPI.friendly(error))
+                                            }
+                                        }
+                                    } label: {
+                                        Label("发到安卓剪贴板",
+                                              systemImage: "doc.on.clipboard")
+                                    }
+                                }
                                 if index < shown.count - 1 {
                                     YangRowDivider(inset: 54)
                                 }

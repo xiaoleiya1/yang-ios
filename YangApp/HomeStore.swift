@@ -12,7 +12,7 @@ import UserNotifications
 /// weather/place when the phone moved more than 500 m.
 @MainActor
 final class HomeStore: ObservableObject {
-    static let base = URL(string: "https://113.44.75.227")!
+    static let base = YangNet.base
 
     struct ServerState: Decodable, Equatable {
         var online: Bool?
@@ -331,7 +331,8 @@ final class HomeStore: ObservableObject {
     @Published var androidPaired: Bool?
     @Published var transient: String?
 
-    private var timers: [Timer] = []
+    private var syncTimer: Timer?
+    private var syncTick = 0
     private var started = false
     /// Home on screen right now (set by HomeView). The 5s
     /// capsule poll only runs then; other pages get the
@@ -353,10 +354,6 @@ final class HomeStore: ObservableObject {
     private var locationDeniedHintShown = false
     private var lastToggleAt = Date.distantPast
 
-    private var deviceToken: String? {
-        let token = UserDefaults.standard.string(forKey: "yang-device-token")
-        return (token?.isEmpty == false) ? token : nil
-    }
 
     func cardEnabled(_ key: String) -> Bool { cards[key] != false }
 
@@ -368,37 +365,30 @@ final class HomeStore: ObservableObject {
         if history.isEmpty { loadHistoryCache() }
         refreshAll()
         startLocation()
-        // Server state is cheap and the card should feel live;
-        // history also refreshes instantly on new pushes below.
-        // 5.2: the 5s poll runs only while home is visible
-        // and the app is active — it used to fire on every
-        // page (and re-render home + reload all widgets).
-        let capsuleTimer = Timer.scheduledTimer(
+        // ONE sync scheduler (7.0): a 5s tick drives every
+        // cadence — capsule while home is visible, the slow
+        // set (capsule+history+settings) every 12th tick.
+        // Background: nothing. Mid-swipe: capsule payloads
+        // are dropped in applyCapsule, next tick refetches.
+        let timer = Timer.scheduledTimer(
             withTimeInterval: 5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.homeVisible,
-                      UIApplication.shared.applicationState
-                          == .active
-                else { return }
-                self.fetchCapsule()
-            }
-        }
-        capsuleTimer.tolerance = 1
-        timers.append(capsuleTimer)
-        let slowTimer = Timer.scheduledTimer(
-            withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self,
                       UIApplication.shared.applicationState
                           == .active
                 else { return }
-                self.fetchCapsule()
-                self.fetchHistory()
-                self.fetchSettings()
+                self.syncTick += 1
+                if self.syncTick % 12 == 0 {
+                    self.fetchCapsule()
+                    self.fetchHistory()
+                    self.fetchSettings()
+                } else if self.homeVisible {
+                    self.fetchCapsule()
+                }
             }
         }
-        slowTimer.tolerance = 5
-        timers.append(slowTimer)
+        timer.tolerance = 1
+        syncTimer = timer
         // No presence heartbeat and no keep-alive in either
         // channel: Bark pushes to the lock screen itself,
         // YANG records wait in the server queue until the
@@ -425,11 +415,44 @@ final class HomeStore: ObservableObject {
         }
     }
 
+    /// Aggregate first (one request when the server offers
+    /// /api/bootstrap), per-endpoint fallback per missing
+    /// section — never dependent on the new endpoint.
     func refreshAll() {
-        fetchCapsule()
-        fetchSettings()
-        fetchHistory()
-        fetchDevices()
+        Task {
+            guard let object = await YangAPI.bootstrap() else {
+                fetchCapsule(); fetchSettings()
+                fetchHistory(); fetchDevices()
+                return
+            }
+            if let section = object["capsule"],
+               let payload = Self.decodeSection(
+                   CapsulePayload.self, section) {
+                applyCapsule(payload)
+            } else { fetchCapsule() }
+            if let section = object["settings"],
+               let payload = Self.decodeSection(
+                   SettingsPayload.self, section) {
+                applySettings(payload)
+            } else { fetchSettings() }
+            if let section = object["history"],
+               let payload = Self.decodeSection(
+                   HistoryPayload.self, section) {
+                applyHistory(payload)
+            } else { fetchHistory() }
+            if let section = object["devices"],
+               let payload = Self.decodeSection(
+                   DevicesPayload.self, section) {
+                applyDevices(payload)
+            } else { fetchDevices() }
+        }
+    }
+
+    private static func decodeSection<T: Decodable>(
+        _ type: T.Type, _ section: Any) -> T? {
+        guard let data = try? JSONSerialization.data(
+                withJSONObject: section) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
     }
 
     private var lastTransient = ""
@@ -458,31 +481,22 @@ final class HomeStore: ObservableObject {
 
     // MARK: - Requests
 
-    private func request(_ path: String, method: String = "GET",
-                         authorized: Bool = false) -> URLRequest {
-        var request = URLRequest(url: Self.base.appendingPathComponent(path))
-        request.httpMethod = method
+    /// All home traffic goes through YangAPI/YangNet (7.0):
+    /// coalescing, retry, human errors — no private session.
+    private func fetch<T: Decodable>(_ path: String,
+                                     method: String = "GET",
+                                     body: [String: Any]? = nil,
+                                     as type: T.Type) async -> T? {
+        var request = YangAPI.request(
+            path, method: method, body: body, authorized: true)
         request.timeoutInterval = 10
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        if authorized, let deviceToken {
-            request.setValue("Bearer " + deviceToken,
-                             forHTTPHeaderField: "Authorization")
-        }
-        return request
+        return try? await YangNet.decode(type, request)
     }
 
+    /// External APIs (weather/place): same session, no token.
     private func fetch<T: Decodable>(_ request: URLRequest,
                                      as type: T.Type) async -> T? {
-        guard let (data, response) = try? await URLSession.shared.data(
-                for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else {
-            return nil
-        }
-        // Decode off the main actor (history payloads are
-        // the big ones); assignment stays on main.
-        return await Task.detached(priority: .userInitiated) {
-            try? JSONDecoder().decode(T.self, from: data)
-        }.value
+        try? await YangNet.decode(type, request)
     }
 
     func fetchCapsule() {
@@ -490,83 +504,87 @@ final class HomeStore: ObservableObject {
         capsuleInFlight = true
         Task {
             defer { capsuleInFlight = false }
-            let payload = await fetch(request("api/capsule"),
+            let payload = await fetch("/api/capsule",
                                       as: CapsulePayload.self)
-            guard !homePaging else { return }
-            let online = payload != nil
-            if serverOnline != online { serverOnline = online }
-            LiveActivityManager.shared.noteServer(online: online)
-            guard var payload else { return }
-            // Quantize to display precision first: cpu/rate
-            // jitter below what the cards can show must not
-            // count as a change (uptime shows minutes).
-            if var server = payload.server {
-                server.cpuPercent = server.cpuPercent?.rounded()
-                server.memoryUsedPercent =
-                    server.memoryUsedPercent?.rounded()
-                server.diskUsedPercent =
-                    server.diskUsedPercent?.rounded()
-                server.load1 = server.load1.map {
-                    ($0 * 100).rounded() / 100 }
-                if let up = server.uptimeSeconds {
-                    server.uptimeSeconds = up / 60 * 60
+            applyCapsule(payload)
+        }
+    }
+
+    private func applyCapsule(_ payload: CapsulePayload?) {
+        guard !homePaging else { return }
+        let online = payload != nil
+        if serverOnline != online { serverOnline = online }
+        LiveActivityManager.shared.noteServer(online: online)
+        guard var payload else { return }
+        // Quantize to display precision first: cpu/rate
+        // jitter below what the cards can show must not
+        // count as a change (uptime shows minutes).
+        if var server = payload.server {
+            server.cpuPercent = server.cpuPercent?.rounded()
+            server.memoryUsedPercent =
+                server.memoryUsedPercent?.rounded()
+            server.diskUsedPercent =
+                server.diskUsedPercent?.rounded()
+            server.load1 = server.load1.map {
+                ($0 * 100).rounded() / 100 }
+            if let up = server.uptimeSeconds {
+                server.uptimeSeconds = up / 60 * 60
+            }
+            payload.server = server
+        }
+        if var android = payload.android {
+            android.rxBps = android.rxBps.map {
+                ($0 / 1024).rounded() * 1024 }
+            android.txBps = android.txBps.map {
+                ($0 / 1024).rounded() * 1024 }
+            android.ageSeconds = nil
+            payload.android = android
+        }
+        if var network = payload.network {
+            network.rxBps = network.rxBps.map {
+                ($0 / 1024).rounded() * 1024 }
+            network.txBps = network.txBps.map {
+                ($0 / 1024).rounded() * 1024 }
+            // Cumulative byte counters change every
+            // poll and nothing displays them; keep the
+            // interface names/state only.
+            network.interfaces = network.interfaces?
+                .mapValues {
+                    NetworkState.Interface(
+                        state: $0.state,
+                        rxBytes: nil, txBytes: nil)
                 }
-                payload.server = server
-            }
-            if var android = payload.android {
-                android.rxBps = android.rxBps.map {
-                    ($0 / 1024).rounded() * 1024 }
-                android.txBps = android.txBps.map {
-                    ($0 / 1024).rounded() * 1024 }
-                android.ageSeconds = nil
-                payload.android = android
-            }
-            if var network = payload.network {
-                network.rxBps = network.rxBps.map {
-                    ($0 / 1024).rounded() * 1024 }
-                network.txBps = network.txBps.map {
-                    ($0 / 1024).rounded() * 1024 }
-                // Cumulative byte counters change every
-                // poll and nothing displays them; keep the
-                // interface names/state only.
-                network.interfaces = network.interfaces?
-                    .mapValues {
-                        NetworkState.Interface(
-                            state: $0.state,
-                            rxBytes: nil, txBytes: nil)
-                    }
-                payload.network = network
-            }
-            // Assign only on change: every @Published set
-            // re-renders the whole home page, and cpu/rate
-            // jitter alone used to do it every 5 seconds.
-            var materialChange = false
-            if server != payload.server {
-                materialChange = server?.online
-                    != payload.server?.online
-                server = payload.server
-            }
-            if network != payload.network {
-                network = payload.network
-            }
-            if android != payload.android {
-                materialChange = materialChange
-                    || android?.online != payload.android?.online
-                    || android?.battery != payload.android?.battery
-                android = payload.android
-            }
-            let newReminders = payload.reminders ?? []
-            if reminders != newReminders {
-                reminders = newReminders
-            }
-            // Widget reloads spend a system budget and wake
-            // the extension; every 5s was burning both.
-            // Material change, at most every 5 minutes.
-            if materialChange,
-               Date().timeIntervalSince(lastWidgetReloadAt) > 300 {
-                lastWidgetReloadAt = Date()
-                WidgetCenter.shared.reloadAllTimelines()
-            }
+            payload.network = network
+        }
+        // Assign only on change: every @Published set
+        // re-renders the whole home page, and cpu/rate
+        // jitter alone used to do it every 5 seconds.
+        var materialChange = false
+        if server != payload.server {
+            materialChange = server?.online
+                != payload.server?.online
+            server = payload.server
+        }
+        if network != payload.network {
+            network = payload.network
+        }
+        if android != payload.android {
+            materialChange = materialChange
+                || android?.online != payload.android?.online
+                || android?.battery != payload.android?.battery
+            android = payload.android
+        }
+        let newReminders = payload.reminders ?? []
+        if reminders != newReminders {
+            reminders = newReminders
+        }
+        // Widget reloads spend a system budget and wake
+        // the extension; every 5s was burning both.
+        // Material change, at most every 5 minutes.
+        if materialChange,
+           Date().timeIntervalSince(lastWidgetReloadAt) > 300 {
+            lastWidgetReloadAt = Date()
+            WidgetCenter.shared.reloadAllTimelines()
         }
     }
 
@@ -575,92 +593,96 @@ final class HomeStore: ObservableObject {
         settingsInFlight = true
         Task {
             defer { settingsInFlight = false }
-            guard let payload = await fetch(request("api/settings"),
-                                            as: SettingsPayload.self)
+            guard let payload = await fetch(
+                    "/api/settings", as: SettingsPayload.self)
             else { return }
-            // cards/layout adopt below, guarded against a
-            // fetch that started before a 首页设置 edit.
-            // A settings fetch that started before a bell tap
-            // must not flip the switch back when it lands.
-            if Date().timeIntervalSince(lastToggleAt) > 10 {
-                let on = payload.notifications != false
-                if notificationsOn != on { notificationsOn = on }
+            applySettings(payload)
+        }
+    }
+
+    private func applySettings(_ payload: SettingsPayload) {
+        // cards/layout adopt below, guarded against a
+        // fetch that started before a 首页设置 edit.
+        // A settings fetch that started before a bell tap
+        // must not flip the switch back when it lands.
+        if Date().timeIntervalSince(lastToggleAt) > 10 {
+            let on = payload.notifications != false
+            if notificationsOn != on { notificationsOn = on }
+        }
+        // Adopt the server channel (dispatch truth), but
+        // a fetch that started before a picker tap must
+        // not flip the selection back when it lands. A
+        // legacy "auto"/missing value migrates to the
+        // Bark default instead of leaving the picker
+        // with nothing selected.
+        if let rules = payload.pushRules, pushRules != rules {
+            pushRules = rules
+        }
+        if !switchingNotificationsMode,
+           Date().timeIntervalSince(lastModeChangeAt) > 10 {
+            if let mode = payload.notificationsMode,
+               PushManager.modes.contains(mode) {
+                notificationsMode = mode
+                // Rules saved under the old forced-Bark
+                // build pin bark per source and would
+                // override a YANG choice; re-pin them.
+                if pushRules.values.contains(
+                    where: { $0.channel != mode }) {
+                    postNotificationsMode(mode, rollbackTo: nil)
+                }
+            } else if payload.notificationsMode
+                        != PushManager.defaultMode {
+                notificationsMode = PushManager.defaultMode
+                postNotificationsMode(
+                    PushManager.defaultMode, rollbackTo: nil)
             }
-            // Adopt the server channel (dispatch truth), but
-            // a fetch that started before a picker tap must
-            // not flip the selection back when it lands. A
-            // legacy "auto"/missing value migrates to the
-            // Bark default instead of leaving the picker
-            // with nothing selected.
-            if let rules = payload.pushRules, pushRules != rules {
-                pushRules = rules
+        }
+        // A fetch that started before a 首页设置 edit
+        // must not flip the layout back when it lands.
+        if Date().timeIntervalSince(
+            lastHomeLayoutChangeAt) > 10 {
+            let newCards = payload.cards ?? [:]
+            if cards != newCards { cards = newCards }
+            if let order = payload.cardsOrder {
+                let known = order.filter {
+                    Self.homeCardKeys.contains($0) }
+                let merged = known + Self.homeCardKeys.filter {
+                    !known.contains($0) }
+                if cardsOrder != merged { cardsOrder = merged }
             }
-            if !switchingNotificationsMode,
-               Date().timeIntervalSince(lastModeChangeAt) > 10 {
-                if let mode = payload.notificationsMode,
-                   PushManager.modes.contains(mode) {
-                    notificationsMode = mode
-                    // Rules saved under the old forced-Bark
-                    // build pin bark per source and would
-                    // override a YANG choice; re-pin them.
-                    if pushRules.values.contains(
-                        where: { $0.channel != mode }) {
-                        postNotificationsMode(mode, rollbackTo: nil)
-                    }
-                } else if payload.notificationsMode
-                            != PushManager.defaultMode {
-                    notificationsMode = PushManager.defaultMode
-                    postNotificationsMode(
-                        PushManager.defaultMode, rollbackTo: nil)
+            if let columns = payload.navColumns {
+                let clamped = min(4, max(2, columns))
+                if navColumns != clamped {
+                    navColumns = clamped
                 }
             }
-            // A fetch that started before a 首页设置 edit
-            // must not flip the layout back when it lands.
-            if Date().timeIntervalSince(
-                lastHomeLayoutChangeAt) > 10 {
-                let newCards = payload.cards ?? [:]
-                if cards != newCards { cards = newCards }
-                if let order = payload.cardsOrder {
-                    let known = order.filter {
-                        Self.homeCardKeys.contains($0) }
-                    let merged = known + Self.homeCardKeys.filter {
-                        !known.contains($0) }
-                    if cardsOrder != merged { cardsOrder = merged }
-                }
-                if let columns = payload.navColumns {
-                    let clamped = min(4, max(2, columns))
-                    if navColumns != clamped {
-                        navColumns = clamped
-                    }
-                }
-                // 网盘+相册 merged into 云空间: fold the two
-                // old nav paths into /tools/cloud/ so saved
-                // order/hidden choices carry over. Cloud is
-                // hidden only if both old entries were.
-                let rawHidden = payload.hiddenTools ?? []
-                var newHidden = rawHidden.filter {
-                    $0 != "/tools/drive/"
-                        && $0 != "/tools/album/"
-                        && $0 != "/tools/cloud/" }
-                if rawHidden.contains("/tools/cloud/")
-                    || (rawHidden.contains("/tools/drive/")
-                        && rawHidden.contains("/tools/album/")) {
-                    newHidden.append("/tools/cloud/")
-                }
-                if hiddenTools != newHidden {
-                    hiddenTools = newHidden
-                }
-                var seenOrder = Set<String>()
-                let newOrder = (payload.toolsOrder ?? [])
-                    .map { $0 == "/tools/drive/"
-                        || $0 == "/tools/album/"
-                        ? "/tools/cloud/" : $0 }
-                    .filter { seenOrder.insert($0).inserted }
-                if toolsOrder != newOrder { toolsOrder = newOrder }
-                let newCustom = payload.customTools ?? []
-                if customTools != newCustom {
-                    customTools = newCustom
-                }
+            // 网盘+相册 merged into 云空间: fold the two
+            // old nav paths into /tools/cloud/ so saved
+            // order/hidden choices carry over. Cloud is
+            // hidden only if both old entries were.
+            let rawHidden = payload.hiddenTools ?? []
+            var newHidden = rawHidden.filter {
+                $0 != "/tools/drive/"
+                    && $0 != "/tools/album/"
+                    && $0 != "/tools/cloud/" }
+            if rawHidden.contains("/tools/cloud/")
+                || (rawHidden.contains("/tools/drive/")
+                    && rawHidden.contains("/tools/album/")) {
+                newHidden.append("/tools/cloud/")
+            }
+            if hiddenTools != newHidden {
+                hiddenTools = newHidden
+            }
+            var seenOrder = Set<String>()
+            let newOrder = (payload.toolsOrder ?? [])
+                .map { $0 == "/tools/drive/"
+                    || $0 == "/tools/album/"
+                    ? "/tools/cloud/" : $0 }
+                .filter { seenOrder.insert($0).inserted }
+            if toolsOrder != newOrder { toolsOrder = newOrder }
+            let newCustom = payload.customTools ?? []
+            if customTools != newCustom {
+                customTools = newCustom
             }
         }
     }
@@ -698,57 +720,65 @@ final class HomeStore: ObservableObject {
         Task {
             defer { historyInFlight = false }
             guard let payload = await fetch(
-                    request("api/push/history", authorized: true),
+                    "/api/push/history",
                     as: HistoryPayload.self) else {
                 if !historyFailed { historyFailed = true }
                 YangAPI.diag("notify_history_load_failed")
-                // Offline cache keeps the last list (and a
-                // truthful badge) instead of an empty page.
                 if history.isEmpty { loadHistoryCache() }
                 syncBadge()
                 return
             }
-            if historyFailed { historyFailed = false }
-            let items = payload.items ?? []
-            let changed = items != history
-            if changed {
-                history = items
-                saveHistoryCache()
-            }
-            if notificationsSheetOpen {
-                markNotificationsRead()
-            } else {
-                syncBadge()
-            }
-            // No change, no widget wake-up (was: every fetch).
-            if changed {
-                WidgetCenter.shared.reloadTimelines(
-                    ofKind: "YangWidget")
-                if let latest = history.first {
-                    LiveActivityManager.shared.noteLatest(
-                        title: latest.title ?? "YANG",
-                        body: latest.body ?? "")
-                }
+            applyHistory(payload)
+        }
+    }
+
+    private func applyHistory(_ payload: HistoryPayload) {
+        if historyFailed { historyFailed = false }
+        let items = payload.items ?? []
+        let changed = items != history
+        if changed {
+            history = items
+            saveHistoryCache()
+        }
+        if notificationsSheetOpen {
+            markNotificationsRead()
+        } else {
+            syncBadge()
+        }
+        // No change, no widget wake-up (was: every fetch).
+        if changed {
+            WidgetCenter.shared.reloadTimelines(
+                ofKind: "YangWidget")
+            if let latest = history.first {
+                LiveActivityManager.shared.noteLatest(
+                    title: latest.title ?? "YANG",
+                    body: latest.body ?? "")
             }
         }
     }
 
-    private func fetchDevices() {
-        struct Payload: Decodable {
-            var androidPaired: Bool?
-            enum CodingKeys: String, CodingKey {
-                case androidPaired = "android_paired"
-            }
-        }
-        Task {
-            guard let payload = await fetch(
-                    request("api/devices/status", authorized: true),
-                    as: Payload.self) else { return }
-            if androidPaired != payload.androidPaired {
-                androidPaired = payload.androidPaired
-            }
+    private struct DevicesPayload: Decodable {
+        var androidPaired: Bool?
+        enum CodingKeys: String, CodingKey {
+            case androidPaired = "android_paired"
         }
     }
+
+    private func fetchDevices() {
+        Task {
+            guard let payload = await fetch(
+                    "/api/devices/status",
+                    as: DevicesPayload.self) else { return }
+            applyDevices(payload)
+        }
+    }
+
+    private func applyDevices(_ payload: DevicesPayload) {
+        if androidPaired != payload.androidPaired {
+            androidPaired = payload.androidPaired
+        }
+    }
+
 
     func toggleNotifications() {
         // Neither channel needs a local notification
@@ -769,8 +799,7 @@ final class HomeStore: ObservableObject {
         var notificationsMode: String?
             }
             guard let payload = await fetch(
-                    request("api/notifications/toggle", method: "POST",
-                            authorized: true),
+                    "/api/notifications/toggle", method: "POST",
                     as: Payload.self), payload.ok == true else {
                 showTransient("通知开关操作失败，检查网络后重试")
                 YangAPI.diag("notify_switch_failed")
@@ -812,13 +841,9 @@ final class HomeStore: ObservableObject {
                     case notificationsMode = "notifications_mode"
                 }
             }
-            var request = request("api/notifications/mode",
-                                  method: "POST", authorized: true)
-            request.setValue("application/json",
-                             forHTTPHeaderField: "Content-Type")
-            request.httpBody = try? JSONSerialization.data(
-                withJSONObject: ["mode": mode])
-            guard let payload = await fetch(request, as: Payload.self),
+            guard let payload = await fetch(
+                    "/api/notifications/mode", method: "POST",
+                    body: ["mode": mode], as: Payload.self),
                   payload.ok == true,
                   payload.notificationsMode == mode else {
                 if let previous {
@@ -1041,13 +1066,9 @@ final class HomeStore: ObservableObject {
             // clearing on failure made records vanish and
             // then resurrect on the next fetch.
             let ok: Bool
-            if let (_, response) = try? await URLSession.shared.data(
-                for: request("api/push/clear", method: "POST",
-                             authorized: true)) {
-                ok = (response as? HTTPURLResponse)?.statusCode == 200
-            } else {
-                ok = false
-            }
+            ok = (try? await YangAPI.json(
+                "/api/push/clear", method: "POST",
+                authorized: true)) != nil
             if ok {
                 history = []
                 historyFailed = false

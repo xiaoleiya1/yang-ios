@@ -268,8 +268,8 @@ struct AdminView: View {
                         item.path, authorized: true)
                     request.timeoutInterval = 10
                     do {
-                        let (_, response) = try await URLSession
-                            .shared.data(for: request)
+                        let (_, response) = try await YangNet
+                            .session.data(for: request)
                         let ms = Int(Date()
                             .timeIntervalSince(start) * 1000)
                         let code = (response

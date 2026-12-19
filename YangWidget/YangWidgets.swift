@@ -28,13 +28,7 @@ enum WidgetKey {
     static let token = "__WIDGET_TOKEN__"
 
     static func request(_ path: String) -> URLRequest {
-        var request = URLRequest(
-            url: URL(string: "https://113.44.75.227" + path)!)
-        request.setValue("Bearer " + token,
-                         forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 5
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        return request
+        YangNet.request(path, token: token, timeout: 5)
     }
 }
 
@@ -76,9 +70,8 @@ struct WidgetLocation {
     /// App group first (freshest, no network), server copy second.
     static func loadWithFallback() async -> WidgetLocation? {
         if let local = load() { return local }
-        guard let (data, response) = try? await URLSession.shared.data(
-                for: WidgetKey.request("/api/location")),
-              (response as? HTTPURLResponse)?.statusCode == 200,
+        guard let data = try? await YangNet.data(
+                WidgetKey.request("/api/location"), retry: false),
               let object = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any],
               object["ok"] as? Bool == true else { return nil }
@@ -367,9 +360,8 @@ struct WeatherProvider: AppIntentTimelineProvider {
             + "&timeformat=unixtime&forecast_days=2&timezone=auto")!
         var request = URLRequest(url: url)
         request.timeoutInterval = 5
-        if let (data, response) = try? await URLSession.shared.data(
-                for: request),
-           (response as? HTTPURLResponse)?.statusCode == 200,
+        if let data = try? await YangNet.data(
+                request, cacheTTL: 60, retry: false),
            let object = try? JSONSerialization.jsonObject(with: data)
                as? [String: Any],
            let current = object["current"] as? [String: Any] {
@@ -812,16 +804,13 @@ struct ServerProvider: AppIntentTimelineProvider {
     }
 
     private func fetch(style: ServerStyle) async -> ServerEntry {
-        var request = URLRequest(
-            url: URL(string: "https://113.44.75.227/api/capsule")!)
-        request.timeoutInterval = 5
-        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let request = YangNet.request("/api/capsule",
+                                      timeout: 5)
         // online stays nil on fetch failure: a widget that
         // cannot reach the server has not proven it offline.
         var entry = ServerEntry(date: Date(), style: style)
-        if let (data, response) = try? await URLSession.shared.data(
-                for: request),
-           (response as? HTTPURLResponse)?.statusCode == 200,
+        if let data = try? await YangNet.data(
+                request, cacheTTL: 60, retry: false),
            let object = try? JSONSerialization.jsonObject(with: data)
                as? [String: Any],
            let server = object["server"] as? [String: Any] {
@@ -1029,8 +1018,7 @@ struct GreetingProvider: TimelineProvider {
                                   temp: loc.temp, code: loc.code)
         let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(loc.lat)&longitude=\(loc.lng)&current=temperature_2m,apparent_temperature,weather_code&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=1&timezone=auto")!
         var req = URLRequest(url: url); req.timeoutInterval = 5
-        if let (data, resp) = try? await URLSession.shared.data(for: req),
-           (resp as? HTTPURLResponse)?.statusCode == 200,
+        if let data = try? await YangNet.data(req, retry: false),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let cur = obj["current"] as? [String: Any] {
             entry.temp = cur["temperature_2m"] as? Double
@@ -1209,13 +1197,10 @@ struct AndroidProvider: TimelineProvider {
     }
     private func fetch() async -> AndroidEntry {
         var entry = AndroidEntry(date: Date())
-        var request = URLRequest(
-            url: URL(string: "https://113.44.75.227/api/capsule")!)
-        request.timeoutInterval = 5
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        if let (data, response) = try? await URLSession.shared.data(
-                for: request),
-           (response as? HTTPURLResponse)?.statusCode == 200,
+        let request = YangNet.request("/api/capsule",
+                                      timeout: 5)
+        if let data = try? await YangNet.data(
+                request, cacheTTL: 60, retry: false),
            let object = try? JSONSerialization.jsonObject(with: data)
                as? [String: Any],
            let android = object["android"] as? [String: Any] {

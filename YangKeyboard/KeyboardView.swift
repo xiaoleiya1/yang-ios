@@ -1989,7 +1989,7 @@ var history = defaults.stringArray(
 forKey: "yang-kb-clip-history") ?? []
 if let current = UIPasteboard.general.string?
 .trimmingCharacters(in:.whitespacesAndNewlines),
-!current.isEmpty {
+!current.isEmpty, current.count <= 500 {
 history.removeAll { $0 == current}
 history.insert(current, at: 0)
 history = Array(history.prefix(20))

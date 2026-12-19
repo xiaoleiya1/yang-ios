@@ -635,44 +635,6 @@ struct RemoteView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func shareRow(_ share: RemoteShare) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(share.deviceName)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(YangTheme.text)
-                Text(share.url == nil ? "旧链接，请重新生成"
-                     : "至 \(Self.dateText(share.expiresAt))")
-                    .font(.caption)
-                    .foregroundStyle(YangTheme.secondary)
-            }
-            Spacer()
-            if let url = share.url, let password = share.password {
-                Button("复制") {
-                    UIPasteboard.general.string =
-                        "查看链接：\(url)\n访问密码：\(password)"
-                    toast.show("链接和密码已复制")
-                }
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(YangTheme.accent)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 7)
-                .glassCapsule()
-                .buttonStyle(.plain)
-            }
-            Button("撤销") {
-                Task { await revokeShare(share) }
-            }
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.red)
-            .padding(.horizontal, 13)
-            .padding(.vertical, 7)
-            .glassCapsule(tint: Color.red.opacity(0.14))
-            .buttonStyle(.plain)
-        }
-        .padding(.vertical, YangLayout.rowVertical)
-    }
-
     // MARK: - Data
 
     private func loadShares() async {

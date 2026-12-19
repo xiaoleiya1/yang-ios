@@ -16,11 +16,8 @@ struct SettingsView: View {
     var onOpenAdmin: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @AppStorage(YangGlassCards.storageKey)
-    private var liquidGlassCards = true
     @AppStorage("yang-immersive") private var immersive = false
     @AppStorage("yang-keep-awake") private var keepAwake = false
-    @AppStorage("yang-haptics") private var haptics = true
     @State private var updateStatus = ""
     /// Set by the automatic check on entry when the server has
     /// a newer build; drives the red dot and the row tap.
@@ -41,18 +38,8 @@ struct SettingsView: View {
     @State private var checkingHealth = false
     /// yang://keyboard / yang://voice 深链直达键盘引导页。
     @State private var showKeyboardGuide = false
-
-    /// Server-side switch (same one as the home bell): the toggle
-    /// only moves when the server confirms, via `notificationsOn`.
-    private var notificationsBinding: Binding<Bool> {
-        Binding(
-            get: { store.notificationsOn },
-            set: { value in
-                if value != store.notificationsOn {
-                    store.toggleNotifications()
-                }
-            })
-    }
+    @State private var clipboardStatus = ""
+    @State private var clipboardBusy = false
 
     private var locationStatus: String {
         _ = permissionTick
@@ -174,12 +161,7 @@ struct SettingsView: View {
             } label: {
                 HStack(spacing: 12) {
                     SettingsRowIcon(symbol: "keyboard.fill")
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("YANG 键盘")
-                        Text("九宫格/26键 · 长按空格语音 · 定制工具栏")
-                            .font(.caption)
-                            .foregroundStyle(YangTheme.secondary)
-                    }
+                    Text("YANG 键盘")
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
@@ -218,6 +200,98 @@ struct SettingsView: View {
                 .onChange(of: keepAwake) { value in
                     UIApplication.shared.isIdleTimerDisabled = value
                 }
+            SettingsRowDivider()
+            clipboardRow
+        }
+    }
+
+    /// 跨端剪贴板 (7.0): iPhone ↔ 安卓 over the existing
+    /// owner command channel; Android sets/reads its real
+    /// system clipboard (clipboard_set / clipboard_get).
+    private var clipboardRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                SettingsRowIcon(symbol: "doc.on.clipboard.fill")
+                Text("跨端剪贴板")
+                Spacer()
+                if clipboardBusy { ProgressView() }
+            }
+            HStack(spacing: 10) {
+                Button("发到安卓") { sendClipboardToAndroid() }
+                    .font(.subheadline.weight(.medium))
+                    .yangGlassButton()
+                Button("取安卓剪贴板") { fetchAndroidClipboard() }
+                    .font(.subheadline.weight(.medium))
+                    .yangGlassButton()
+            }
+            .disabled(clipboardBusy)
+            if !clipboardStatus.isEmpty {
+                Text(clipboardStatus)
+                    .font(.footnote)
+                    .foregroundStyle(YangTheme.secondary)
+            }
+        }
+        .padding(.vertical, 10)
+    }
+
+    private func sendClipboardToAndroid() {
+        let text = UIPasteboard.general.string?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !text.isEmpty else {
+            clipboardStatus = "本机剪贴板是空的，先复制一段文字"
+            return
+        }
+        clipboardBusy = true
+        clipboardStatus = "正在发送…"
+        Task { @MainActor in
+            do {
+                _ = try await AgentControl.send(
+                    ["type": "clipboard_set", "text": text])
+                clipboardStatus = "已发到安卓剪贴板"
+                YangAPI.haptic()
+            } catch {
+                clipboardStatus = "发送失败："
+                    + YangAPI.friendly(error)
+                YangAPI.diag("clipboard_send_failed",
+                             clipboardStatus)
+            }
+            clipboardBusy = false
+        }
+    }
+
+    private func fetchAndroidClipboard() {
+        clipboardBusy = true
+        clipboardStatus = "正在读取…"
+        Task { @MainActor in
+            do {
+                let view = try await AgentControl.send(
+                    ["type": "clipboard_get"])
+                // result may arrive as an object or as a
+                // JSON string, depending on the channel.
+                var text = ""
+                if let result = view["result"] as? [String: Any] {
+                    text = result["text"] as? String ?? ""
+                } else if let raw = view["result"] as? String,
+                          let data = raw.data(using: .utf8),
+                          let result = (try? JSONSerialization
+                              .jsonObject(with: data))
+                              as? [String: Any] {
+                    text = result["text"] as? String ?? ""
+                }
+                if text.isEmpty {
+                    clipboardStatus = "安卓剪贴板是空的"
+                } else {
+                    UIPasteboard.general.string = text
+                    clipboardStatus = "已复制到本机（\(text.count) 字）"
+                    YangAPI.haptic()
+                }
+            } catch {
+                clipboardStatus = "读取失败："
+                    + YangAPI.friendly(error)
+                YangAPI.diag("clipboard_fetch_failed",
+                             clipboardStatus)
+            }
+            clipboardBusy = false
         }
     }
 
@@ -227,14 +301,7 @@ struct SettingsView: View {
     private var notificationModeRow: some View {
         HStack(spacing: 12) {
             SettingsRowIcon(symbol: "bell.badge.fill")
-            VStack(alignment: .leading, spacing: 2) {
-                Text("通知方式")
-                Text(store.notificationsMode == "yang"
-                     ? "软件内接收 · 不保活"
-                     : "锁屏推送 · 不耗电")
-                    .font(.caption)
-                    .foregroundStyle(YangTheme.secondary)
-            }
+            Text("通知方式")
             Spacer(minLength: 8)
             Picker("通知方式", selection: Binding(
                 get: { store.notificationsMode },
@@ -247,40 +314,6 @@ struct SettingsView: View {
             .accessibilityLabel("通知方式")
         }
         .padding(.vertical, 10)
-    }
-
-    private func openSystemSettings() {
-        if let url = URL(string: UIApplication.openSettingsURLString) {
-            UIApplication.shared.open(url)
-        }
-    }
-
-    private var permissionCard: some View {
-        SettingsSection("权限") {
-            // Each row goes to system Settings: the status
-            // text alone was a dead end when it said 已拒绝.
-            Button { openSystemSettings() } label: {
-                SettingsValueRow("定位", symbol: "location.fill",
-                                 value: locationStatus)
-            }
-            .buttonStyle(.plain)
-            SettingsRowDivider()
-            Button { openSystemSettings() } label: {
-                SettingsValueRow("通知", symbol: "bell.fill",
-                                 value: notificationStatus)
-            }
-            .buttonStyle(.plain)
-            SettingsRowDivider()
-            Button { openSystemSettings() } label: {
-                SettingsValueRow("相册", symbol: "photo.on.rectangle",
-                                 value: photoStatus)
-            }
-            .buttonStyle(.plain)
-            SettingsRowDivider()
-            SettingsActionRow("去系统设置修改", symbol: "gearshape") {
-                openSystemSettings()
-            }
-        }
     }
 
     private var photoStatus: String {
@@ -463,36 +496,25 @@ struct SettingsView: View {
         completion: ((Bool?) -> Void)? = nil) {
         let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
             as? String ?? "0"
-        guard let endpoint = URL(
-            string: "https://113.44.75.227/api/update/ios") else {
-            completion?(nil)
-            return
-        }
-        var request = URLRequest(url: endpoint)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 10
-        URLSession.shared.dataTask(with: request) { data, response, _ in
-            guard let data,
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  let info = try? JSONSerialization.jsonObject(with: data)
-                      as? [String: Any],
+        Task { @MainActor in
+            // Cached 1h in YangNet: re-entering settings or
+            // tapping the version row does not re-hit the
+            // channel; a manual tap after an hour re-checks.
+            guard let info = try? await YangAPI.json(
+                    "/api/update/ios", cacheTTL: 3600),
                   let version = info["version"] as? String,
                   let urlText = info["url"] as? String,
                   let url = URL(string: urlText) else {
                 DiagLog.record("settings_update_check_failed")
-                DispatchQueue.main.async { completion?(nil) }
+                completion?(nil)
                 return
             }
             let newer = version.compare(current, options: .numeric)
                 == .orderedDescending
-            DispatchQueue.main.async {
-                // Clear a stale red dot too (already updated
-                // via the download page since last check).
-                availableUpdate = newer
-                    ? (version: version, url: url) : nil
-                completion?(newer)
-            }
-        }.resume()
+            availableUpdate = newer
+                ? (version: version, url: url) : nil
+            completion?(newer)
+        }
     }
 
     /// Tapping the version row (red dot showing) downloads the
@@ -521,7 +543,7 @@ struct SettingsView: View {
         var downloadRequest = URLRequest(url: update.url)
         downloadRequest.cachePolicy =
             .reloadIgnoringLocalCacheData
-        URLSession.shared.downloadTask(with: downloadRequest) {
+        YangNet.downloadSession.downloadTask(with: downloadRequest) {
             file, response, _ in
             // Without the status check an error page would be
             // saved and shared as if it were the IPA.
@@ -617,32 +639,6 @@ private struct SettingsToggleRow: View {
             }
         }
         .padding(.vertical, 8)
-    }
-}
-
-private struct SettingsValueRow: View {
-    var title: String
-    var symbol: String
-    var value: String
-
-    init(_ title: String, symbol: String, value: String) {
-        self.title = title
-        self.symbol = symbol
-        self.value = value
-    }
-
-    var body: some View {
-        HStack(spacing: 12) {
-            SettingsRowIcon(symbol: symbol)
-            Text(title)
-            Spacer()
-            Text(value).foregroundStyle(YangTheme.secondary)
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(YangTheme.secondary.opacity(0.7))
-        }
-        .padding(.vertical, 10)
-        .contentShape(Rectangle())
     }
 }
 

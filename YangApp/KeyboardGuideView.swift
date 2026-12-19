@@ -97,7 +97,7 @@ struct KeyboardGuideView: View {
         VStack(alignment: .leading, spacing: 8) {
             YangSectionTitle("语音输入")
             VStack(alignment: .leading, spacing: 12) {
-                Text("键盘里的语音需要 YANG 先拿到麦克风和语音识别授权，在这里一次授完。键盘里长按空格键录音、松手自动上屏，也可以点工具栏麦克风。离线模型推理引擎未接入前走系统语音识别。")
+                Text("长按空格说话，松手上屏。离线引擎未接入前用系统语音。")
                     .font(.footnote)
                     .foregroundStyle(YangTheme.secondary)
                 if !voiceStatus.isEmpty {
@@ -159,7 +159,7 @@ struct KeyboardGuideView: View {
         VStack(alignment: .leading, spacing: 8) {
             YangSectionTitle("离线语音模型")
             VStack(alignment: .leading, spacing: 14) {
-                Text("模型按需下载，不塞进安装包。下载后存在本机共享容器，键盘直接读；不用可随时删除。当前：\(voiceModels.engineDescription)。")
+                Text("当前：\(voiceModels.engineDescription)")
                     .font(.footnote)
                     .foregroundStyle(YangTheme.secondary)
                 ForEach(VoiceModelSpec.all) { spec in
@@ -170,7 +170,7 @@ struct KeyboardGuideView: View {
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(YangTheme.accent)
                 }
-                Text("本机可用空间 \(VoiceModelStore.formatBytes(voiceModels.freeBytes())) · 下载会先查空间、下载后做 SHA-256 校验，损坏自动丢弃。")
+                Text("可用空间 \(VoiceModelStore.formatBytes(voiceModels.freeBytes()))")
                     .font(.caption)
                     .foregroundStyle(YangTheme.secondary)
             }
@@ -293,9 +293,6 @@ struct KeyboardGuideView: View {
                                 in: RoundedRectangle(
                                     cornerRadius: YangLayout.radiusRow,
                                     style: .continuous))
-                Text("默认九宫格：按数字键组拼音，点候选或空格上屏，重输清组合串。左上角展开功能面板，可切 26 键/英文、定制工具栏；长按空格语音输入。")
-                    .font(.footnote)
-                    .foregroundStyle(YangTheme.secondary)
             }
             .yangGroupedCard()
         }

@@ -69,7 +69,6 @@ struct HonorView: View {
     @State private var entryForm: EditingEntry?
     @State private var savingCatalog = false
     @State private var form: FormKind?
-    @State private var showSearch = false
     @State private var showUpload = false
     @State private var updateAlert: String?
     @FocusState private var searchFocused: Bool
@@ -872,18 +871,6 @@ struct HonorView: View {
         }
     }
 
-    private func seriesGroups(
-        _ list: [HonorSummary]
-    ) -> [(name: String, entries: [HonorSummary])] {
-        var order: [String] = []
-        var map: [String: [HonorSummary]] = [:]
-        for entry in list {
-            let key = entry.series.isEmpty ? "其他" : entry.series
-            if map[key] == nil { order.append(key) }
-            map[key, default: []].append(entry)
-        }
-        return order.map { (name: $0, entries: map[$0] ?? []) }
-    }
 
     private func entryRows(_ list: [HonorSummary],
                            showCategory: Bool) -> some View {
@@ -1270,10 +1257,6 @@ struct HonorView: View {
                             .frame(width: index == salesPage
                                    ? 18 : 7, height: 7)
                     }
-                    Text("左右滑看近 \(cards.count) 天")
-                        .font(.caption)
-                        .foregroundStyle(YangTheme.secondary)
-                        .padding(.leading, 4)
                 }
                 .animation(YangMotion.spring, value: salesPage)
             }
@@ -2368,29 +2351,6 @@ struct HonorView: View {
 
 // MARK: - Models
 
-struct HonorCatalog: Codable {
-    var updatedAt: String = ""
-    var note: String = ""
-    var categories: [HonorCategory] = []
-
-    enum CodingKeys: String, CodingKey {
-        case updatedAt = "updated_at"
-        case note, categories
-    }
-
-    init() {}
-
-    init(from decoder: Decoder) throws {
-        let box = try decoder.container(keyedBy: CodingKeys.self)
-        updatedAt = try box.decodeIfPresent(
-            String.self, forKey: .updatedAt) ?? ""
-        note = try box.decodeIfPresent(
-            String.self, forKey: .note) ?? ""
-        categories = try box.decodeIfPresent(
-            [HonorCategory].self, forKey: .categories) ?? []
-    }
-}
-
 struct HonorCategory: Codable, Identifiable {
     var id: String
     var name: String
@@ -2468,15 +2428,6 @@ struct HonorCategoryMeta: Codable, Identifiable {
     var items: Int = 0
 }
 
-struct HonorStats: Codable {
-    var updatedAt: String = ""
-    var perCategory: [HonorCategoryMeta] = []
-    enum CodingKeys: String, CodingKey {
-        case updatedAt = "updated_at"
-        case perCategory = "per_category"
-    }
-}
-
 struct HonorSummary: Codable, Identifiable {
     var id: String
     var title: String
@@ -2492,22 +2443,6 @@ struct HonorSummary: Codable, Identifiable {
              updated, category
         case categoryName = "category_name"
     }
-}
-
-struct HonorPage: Codable {
-    var updatedAt: String = ""
-    var note: String = ""
-    var total: Int = 0
-    var items: [HonorSummary] = []
-    enum CodingKeys: String, CodingKey {
-        case updatedAt = "updated_at"
-        case note, total, items
-    }
-}
-
-struct HonorSearchResult: Codable {
-    var count: Int = 0
-    var items: [HonorSummary] = []
 }
 
 /// Local database: full catalog + store snapshot downloaded
