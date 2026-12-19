@@ -86,6 +86,11 @@ final class RemoteSession: NSObject, ObservableObject {
     @Published var connectingHint: String?
     @Published var frame: UIImage?
     @Published var statsText = ""
+    /// Structured readouts for the viewer's top info bar
+    /// (在线 / 延迟 / 分辨率 / 帧率 in one strip); statsText
+    /// stays for the side panel's combined line.
+    @Published private(set) var latencyMs: Double?
+    @Published private(set) var fps: Int?
     /// Cumulative frame traffic since `resetTraffic()` (the
     /// manual-streaming switch in 安卓控制 shows this so the
     /// owner can see what the live picture costs).
@@ -119,7 +124,6 @@ final class RemoteSession: NSObject, ObservableObject {
     private var frameBytes = 0
     private var statsAt = Date()
     private var fpsText = ""
-    private var latencyMs: Double?
     private var pingSeq = 0
     private var pingInFlightAt: Date?
     private var waitTimer: Task<Void, Never>?
@@ -542,6 +546,7 @@ final class RemoteSession: NSObject, ObservableObject {
         statsAt = Date()
         fpsText = ""
         latencyMs = nil
+        fps = nil
         statsText = ""
     }
 
@@ -642,6 +647,7 @@ final class RemoteSession: NSObject, ObservableObject {
         if now.timeIntervalSince(statsAt) >= 1 {
             let fps = frameCount
             let kbps = frameBytes * 8 / 1000
+            self.fps = fps
             fpsText = "\(fps)fps · \(kbps)kbps"
             frameCount = 0
             frameBytes = 0

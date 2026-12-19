@@ -412,8 +412,8 @@ final class HomeStore: ObservableObject {
             object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                if androidPaired != true { androidPaired = true }
-                fetchDevices()
+                if self.androidPaired != true { self.androidPaired = true }
+                self.fetchDevices()
             }
         }
     }

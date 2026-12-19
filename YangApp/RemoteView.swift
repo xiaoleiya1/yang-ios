@@ -252,11 +252,27 @@ struct RemoteView: View {
             return "面容验证未通过"
         }
         do {
-            let object = try await YangAPI.json(
-                "/api/device/pair-request/approve-code",
-                method: "POST",
-                body: ["code": code, "remark": remark],
-                authorized: true)
+            // POST /api/pair/code (owner token; Face ID
+            // above). Older servers only know the
+            // approve-code spelling: fall back on a bare
+            // route 404 only -- a wrong code also 404s,
+            // with its own message, and must not be
+            // retried (it would double-count the failure).
+            let object: [String: Any]
+            do {
+                object = try await YangAPI.json(
+                    "/api/pair/code", method: "POST",
+                    body: ["code": code, "remark": remark],
+                    authorized: true)
+            } catch let error as YangAPI.APIError
+                        where error.status == 404
+                            && error.message == "not found" {
+                object = try await YangAPI.json(
+                    "/api/device/pair-request/approve-code",
+                    method: "POST",
+                    body: ["code": code, "remark": remark],
+                    authorized: true)
+            }
             savePairRemark(remark, response: object)
             session.refreshDevices()
             NotificationCenter.default.post(
@@ -859,13 +875,16 @@ private struct PairCodeSheet: View {
 /// click, long press = right click, long-press-then-move =
 /// drag (button held), two fingers scroll, pinch zooms the
 /// picture. No touch/mouse toggle. Android keeps its native
-/// tap / swipe / long-press. Chrome is one compact 40pt
-/// floating capsule at the top centre (magnify / unlock on
-/// Android, magnify / Windows key / keyboard on Windows --
-/// icons only, no labels), one matching bottom capsule for
-/// the Android back / home / recents keys, plus the slim
-/// right-edge handle for device info / disconnect. No action
-/// is duplicated between capsules.
+/// tap / swipe / long-press. Normal mode chrome is one
+/// info bar in its own blank strip under the status bar
+/// (在线 / 延迟 / 分辨率 / 帧率 + X disconnect, never over
+/// the picture: the fit picture is anchored to the bottom
+/// edge and all leftover blank collects above it, under
+/// the bar). Android controls live in the right rail,
+/// Windows controls in the right-edge slide-in panel.
+/// Fullscreen drops the bar and the status bar, the
+/// picture aspect-FILLs the whole display with no blank
+/// on any side, and controls slide in from the side edge.
 /// The keyboard button expands a modifier row
 /// (esc/shift/ctrl/alt/del/tab) above the system keyboard;
 /// shift/ctrl/alt are sticky and combine with the next key.
@@ -956,7 +975,7 @@ private struct RemoteViewer: View {
                 // Only the picture ignores the container
                 // safe area: bottom edge in normal mode
                 // (the old bottom blank moves to the top
-                // blank, where the latency strip lives),
+                // strip, where the info bar lives),
                 // every edge in fullscreen so the fill
                 // reaches the physical display. Chrome /
                 // rail keep the safe area, so no control
@@ -969,26 +988,22 @@ private struct RemoteViewer: View {
                         .container,
                         edges: isFullscreen ? .all : .bottom)
                 if connectingIsAndroid, !isFullscreen {
-                    androidRail.frame(width: 48)
+                    // Rail top buttons start below the info
+                    // bar strip; bottom keys stay put.
+                    androidRail
+                        .frame(width: 48)
+                        .padding(.top, Self.topBarHeight)
                 }
             }
             VStack(spacing: 0) {
                 if !isFullscreen {
-                    topStatusRow
-                        .padding(.horizontal, 8)
-                    if !connectingIsAndroid {
-                        topCapsule.padding(.top, 6)
-                    }
-                    latencyStrip
-                        .padding(.horizontal, 8)
-                        .padding(.top, 6)
+                    topInfoBar
                 }
                 Spacer(minLength: 0)
                 if showKeyboard {
                     keyboardPanel
                 }
             }
-            .padding(.top, 4)
             .zIndex(2)
             if isFullscreen {
                 fullscreenChrome.zIndex(3)
@@ -1003,8 +1018,9 @@ private struct RemoteViewer: View {
         // to push chrome under the island / home
         // indicator and, with the shell's `.clipped()`,
         // cut the picture at the safe-area bounds.
-        .padding(.top, isFullscreen ? 0 : 2)
         .statusBarHidden(isFullscreen)
+        .persistentSystemOverlays(
+            isFullscreen ? .hidden : .automatic)
         .animation(YangMotion.spring, value: isFullscreen)
         .onChange(of: isFullscreen) { fullscreen in
             // The shell hides the status bar from this;
@@ -1015,6 +1031,11 @@ private struct RemoteViewer: View {
                 fullscreen
             zoomScale = 1
             zoomOffset = .zero
+            // The picture area changed height (info bar
+            // strip in/out): re-ask Windows for a matching
+            // resolution instead of waiting for a rotation.
+            lastDisplayKey = nil
+            requestDisplay(size: viewportSize)
         }
         .onDisappear {
             RemoteFullscreenState.shared.isFullscreen = false
@@ -1084,7 +1105,7 @@ private struct RemoteViewer: View {
             + (session.frame == nil ? "|waiting" : "|live")
     }
 
-    // MARK: - Floating capsules (top / Android bottom)
+    // MARK: - Top info bar / floating chrome
 
     /// Deep blue-gray ink #0a1d2b, fixed in both appearances:
     /// the capsules are near-white glass over the picture, so
@@ -1111,75 +1132,82 @@ private struct RemoteViewer: View {
                     radius: 8, y: 2)
     }
 
-    /// Compact top capsule, 40pt tall, icons only (18pt
-    /// semibold, 44pt touch targets, no dividers, no text).
-    /// Android: magnify / unlock -- home lives in the bottom
-    /// capsule only. Windows: magnify / Windows key (2x2
-    /// window grid) / keyboard.
-    /// One top row: online dot + channel + resolution on
-    /// the left, red double-circle disconnect at the
-    /// top-right. fps/latency live in the latency strip
-    /// below, in the top blank.
-    private var topStatusRow: some View {
+    /// Height of the dedicated blank strip under the
+    /// status bar that holds the info bar. The fit
+    /// picture never enters it (fittedRect reserves it),
+    /// so the bar never overlaps the picture; the
+    /// leftover blank that used to sit at the bottom is
+    /// all up here instead.
+    private static let topBarHeight: CGFloat = 48
+
+    /// The one top info bar: ● 在线/连接中 · 延迟 · 分辨率
+    /// · 帧率 on the left, red X disconnect at the right.
+    /// Placeholders keep the width stable before the
+    /// first ping/frame stats land. The strip itself is
+    /// a solid hit area, so touches on the blank never
+    /// fall through to the picture gesture.
+    private var topInfoBar: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(session.frame == nil
-                          ? Color.orange : Color.green)
-                    .frame(width: 8, height: 8)
-                Text(session.frame == nil ? "连接中" : "在线")
-                    .font(.caption.weight(.semibold))
-                Text(channelText)
-                    .font(.caption)
-                    .foregroundStyle(remoteInk.opacity(0.65))
-                if let w = device?.screenW,
-                   let h = device?.screenH, w > 0 {
-                    Text("\(w)×\(h)")
-                        .font(.caption)
-                        .foregroundStyle(
-                            remoteInk.opacity(0.65))
-                        .monospacedDigit()
-                }
-            }
-            .foregroundStyle(remoteInk)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(remoteGlass(Capsule(
-                style: .continuous)))
+            Circle()
+                .fill(session.frame == nil
+                      ? Color.orange : Color.green)
+                .frame(width: 8, height: 8)
+            Text(session.frame == nil ? "连接中" : "在线")
+                .font(.caption.weight(.semibold))
+            infoItem(session.latencyMs.map {
+                "延迟 \(Int($0.rounded()))ms"
+            } ?? "延迟 --ms")
+            infoItem(resolutionText)
+            infoItem(session.fps.map { "\($0)fps" }
+                     ?? "--fps")
             Spacer(minLength: 0)
             disconnectButton
         }
+        .foregroundStyle(remoteInk)
+        .padding(.leading, 14)
+        .padding(.trailing, 6)
+        .frame(height: Self.topBarHeight)
+        // Flat strip, no shadow: nothing of the bar may
+        // spill onto the picture below it.
+        .background(
+            ZStack {
+                Color.white.opacity(0.92)
+                LinearGradient(
+                    colors: [YangTheme.skyLight.opacity(0.20),
+                             YangTheme.mint.opacity(0.16)],
+                    startPoint: .leading, endPoint: .trailing)
+            }
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(remoteInk.opacity(0.08))
+                    .frame(height: 0.5)
+            })
+        .contentShape(Rectangle())
+        .onTapGesture {}
+        .accessibilityElement(children: .contain)
     }
 
-    /// Latency strip in the top blank, under the status
-    /// row / top capsule: fps · bitrate · 延迟 in full,
-    /// left-aligned so it never meets the disconnect
-    /// button or the side handle. Placeholder until the
-    /// first ping/frame stats land, so the strip's height
-    /// (and the picture below it) never jumps.
-    private var latencyStrip: some View {
-        HStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "timer")
-                    .font(.caption.weight(.semibold))
-                Text(session.statsText.isEmpty
-                     ? "延迟测量中…"
-                     : session.statsText)
-                    .font(.caption)
-                    .monospacedDigit()
-                    .lineLimit(1)
-            }
-            .foregroundStyle(remoteInk.opacity(0.75))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(remoteGlass(Capsule(
-                style: .continuous)))
-            Spacer(minLength: 0)
+    private func infoItem(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(remoteInk.opacity(0.7))
+            .monospacedDigit()
+            .lineLimit(1)
+            .fixedSize()
+    }
+
+    /// Stream resolution (actual frame size once frames
+    /// land, the device's reported screen before that).
+    private var resolutionText: String {
+        if let size = session.frame?.size,
+           size.width > 0, size.height > 0 {
+            return "\(Int(size.width))×\(Int(size.height))"
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(session.statsText.isEmpty
-                            ? "延迟测量中"
-                            : session.statsText)
+        if let w = device?.screenW, let h = device?.screenH,
+           w > 0, h > 0 {
+            return "\(w)×\(h)"
+        }
+        return "--×--"
     }
 
     /// Live control channel. Android on LAN = ADB direct;
@@ -1295,84 +1323,6 @@ private struct RemoteViewer: View {
                 }
             }
         }
-    }
-
-    private var topCapsule: some View {
-        HStack(spacing: 0) {
-            capsuleButton(
-                symbol: zoomScale > 1.01
-                    ? "magnifyingglass.circle.fill" : "magnifyingglass",
-                label: zoomScale > 1.01 ? "还原画面" : "放大画面") {
-                toggleZoom()
-            }
-            if isAndroid {
-                capsuleButton(symbol: "lock.open", label: "解锁") {
-                    unlockAndroid()
-                }
-            } else {
-                capsuleButton(
-                    symbol: "arrow.up.left.and.arrow.down.right",
-                    label: "全屏") {
-                    withAnimation(YangMotion.spring) {
-                        isFullscreen = true
-                    }
-                    showSideChrome = false
-                }
-                capsuleButton(label: "Windows 键",
-                              disabled: device == nil) {
-                    sendKey("Win")
-                } content: {
-                    WindowsGridIcon()
-                        .fill(remoteInk)
-                        .frame(width: 17, height: 17)
-                }
-                capsuleButton(
-                    symbol: showKeyboard
-                        ? "keyboard.chevron.compact.down" : "keyboard",
-                    label: showKeyboard ? "收起键盘" : "键盘",
-                    disabled: device == nil) {
-                    withAnimation(YangMotion.spring) {
-                        showKeyboard.toggle()
-                    }
-                    focusKeyboardSoon()
-                }
-            }
-        }
-        .padding(.horizontal, 4)
-        .frame(height: 40)
-        .background(remoteGlass(Capsule(style: .continuous)))
-    }
-
-    private func capsuleButton(
-        symbol: String, label: String,
-        disabled: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        capsuleButton(label: label, disabled: disabled,
-                      action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(remoteInk)
-        }
-    }
-
-    private func capsuleButton<Content: View>(
-        label: String, disabled: Bool = false,
-        action: @escaping () -> Void,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        Button {
-            YangAPI.haptic()
-            action()
-        } label: {
-            content()
-                .frame(width: 44, height: 40)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
-        .disabled(disabled)
-        .opacity(disabled ? 0.4 : 1)
     }
 
     private func focusKeyboardSoon() {
@@ -1796,9 +1746,9 @@ private struct RemoteViewer: View {
             .foregroundStyle(remoteInk)
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(.horizontal, 4)
-            // Android back/home/recents live in the bottom
-            // capsule and unlock in the top one; the panel
-            // keeps only what no capsule covers.
+            // Android back/home/recents/unlock live in the
+            // right rail; the panel repeats them for
+            // fullscreen, where the rail collects.
             if isAndroid {
                 if viewOnly {
                     // 观看模式： picture + zoom only, every
@@ -1822,17 +1772,35 @@ private struct RemoteViewer: View {
                     }
                 }
                 chromeButton(zoomScale > 1.01 ? "magnifyingglass.circle.fill" : "magnifyingglass", zoomScale > 1.01 ? "还原画面" : "放大画面") { toggleZoom(); scheduleSideChromeHide() }
+            } else {
+                // Windows controls live here (slide-in from
+                // the side edge) so the top stays a single
+                // info bar with nothing over the picture.
+                chromeButton(zoomScale > 1.01 ? "magnifyingglass.circle.fill" : "magnifyingglass", zoomScale > 1.01 ? "还原画面" : "放大画面") { toggleZoom(); scheduleSideChromeHide() }
+                windowsKeyButton
+                chromeButton(showKeyboard ? "keyboard.chevron.compact.down" : "keyboard", showKeyboard ? "收起键盘" : "键盘") {
+                    withAnimation(YangMotion.spring) {
+                        showKeyboard.toggle()
+                    }
+                    focusKeyboardSoon()
+                    hideSideChrome()
+                }
             }
             if isFullscreen {
-                // Windows fullscreen hides the top capsule
-                // (its fullscreen toggle with it), so the
-                // slide-in panel must carry the way out --
-                // disconnect used to be the only exit.
                 chromeButton(
                     "arrow.down.right.and.arrow.up.left",
                     "退出全屏") {
                     withAnimation(YangMotion.spring) {
                         isFullscreen = false
+                    }
+                    hideSideChrome()
+                }
+            } else if !isAndroid {
+                chromeButton(
+                    "arrow.up.left.and.arrow.down.right",
+                    "全屏") {
+                    withAnimation(YangMotion.spring) {
+                        isFullscreen = true
                     }
                     hideSideChrome()
                 }
@@ -1866,6 +1834,32 @@ private struct RemoteViewer: View {
                         hideSideChrome()
                     }
                 })
+    }
+
+    /// Windows key row for the side panel, same shape as
+    /// chromeButton but with the drawn 2x2 grid glyph.
+    private var windowsKeyButton: some View {
+        Button {
+            YangAPI.haptic()
+            sendKey("Win")
+            scheduleSideChromeHide()
+        } label: {
+            HStack(spacing: 6) {
+                WindowsGridIcon()
+                    .fill(remoteInk)
+                    .frame(width: 14, height: 14)
+                Text("Windows 键")
+                    .font(.subheadline.weight(.medium))
+            }
+            .foregroundStyle(remoteInk)
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .contentShape(Capsule())
+            .background(remoteInk.opacity(0.06), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(device == nil)
+        .opacity(device == nil ? 0.4 : 1)
+        .accessibilityLabel("Windows 键")
     }
 
     private func chromeButton(
@@ -1980,6 +1974,7 @@ private struct RemoteViewer: View {
                                     .white.opacity(0.6))
                         }
                     }
+                    .position(x: rect.midX, y: rect.midY)
                     .allowsHitTesting(false)
                 }
                 RemoteGestureView(callbacks: gestureCallbacks(
@@ -2032,15 +2027,20 @@ private struct RemoteViewer: View {
                 y: (size.height - filled.height) / 2,
                 width: filled.width, height: filled.height)
         }
+        // Normal mode: the info bar owns its own blank
+        // strip under the status bar, so the picture
+        // fits in the area below it -- never under the
+        // bar. Anchored low (aspect-fit, never cropped):
+        // the picture's bottom edge is the display's
+        // bottom edge, and every leftover blank collects
+        // at the top, in/above that strip, instead of
+        // sitting as a dead bar at the bottom.
+        let availableHeight = max(
+            1, size.height - Self.topBarHeight)
         let scale = min(size.width / imageSize.width,
-                        size.height / imageSize.height)
+                        availableHeight / imageSize.height)
         let fitted = CGSize(width: imageSize.width * scale,
                             height: imageSize.height * scale)
-        // Anchored low and as large as fits (aspect-fit,
-        // never cropped): the picture's bottom edge is
-        // the display's bottom edge, and all leftover
-        // space collects in the top blank under the
-        // status row / latency strip.
         return CGRect(x: (size.width - fitted.width) / 2,
                       y: size.height - fitted.height,
                       width: fitted.width, height: fitted.height)
@@ -2323,7 +2323,7 @@ private struct RemoteViewer: View {
 
 /// Windows key glyph: 2x2 rounded squares, drawn (not the
 /// word "Win", not an SF symbol) so it reads as the Windows
-/// key at 17pt inside the top capsule.
+/// key in the side panel.
 private struct WindowsGridIcon: Shape {
     func path(in rect: CGRect) -> Path {
         var path = Path()
