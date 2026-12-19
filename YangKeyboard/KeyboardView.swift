@@ -2187,6 +2187,53 @@ KBSettings.sharedDefaults().set(
 customPhrases, forKey: "yang-kb-phrases")
 }
 
+    // MARK: - 语音面板（未录音时：开始 / 兜底）
+
+    private var voicePanel: some View {
+        VStack(spacing: 14) {
+            panelHeader("语音")
+            Spacer(minLength: 0)
+            Button {
+                haptic()
+                voiceReview = nil
+                voiceInserted = ""
+                voiceFromSpace = false
+                voice.start(fullAccess: actions.hasFullAccess)
+            } label: {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 30, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 76, height: 76)
+                    .background(KBColor.accent, in: Circle())
+                    .shadow(color: KBColor.accent.opacity(0.35),
+                            radius: 10, y: 4)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(KBKeyButtonStyle())
+            .accessibilityLabel("开始语音输入")
+            if case .denied(let message) = voice.state {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(KBColor.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                Button("打开 YANG 语音") {
+                    actions.openURL("yang://voice")
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(KBColor.accent)
+                .buttonStyle(.plain)
+            } else {
+                Text("点麦克风说话，或长按空格")
+                    .font(.footnote)
+                    .foregroundStyle(KBColor.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+    }
+
     // MARK: - 键盘设置（只留高度，默认好用）
     // 布局在「键盘选择」一个入口；工具栏固定；
     // 单手/悬浮/定制已砍，不堆设置。
