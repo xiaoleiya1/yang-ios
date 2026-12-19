@@ -114,6 +114,7 @@ struct SettingsView: View {
             for: UIApplication.didBecomeActiveNotification)) { _ in
             permissionTick += 1
             refreshNotificationStatus()
+            checkForUpdate()
         }
         .onChange(of: store.transient) { transient in
             // Bell-toggle failures land on the home capsule,
@@ -493,15 +494,22 @@ struct SettingsView: View {
     /// false = already current, nil = check failed. The
     /// on-appear call passes none and stays silent.
     private func checkForUpdate(
+        force: Bool = false,
         completion: ((Bool?) -> Void)? = nil) {
         let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
             as? String ?? "0"
         Task { @MainActor in
-            // Cached 1h in YangNet: re-entering settings or
-            // tapping the version row does not re-hit the
-            // channel; a manual tap after an hour re-checks.
+            // Manual tap always re-hits the channel: the old
+            // 1h cache made a just-published build invisible
+            // ("already latest") for up to an hour. The
+            // silent on-appear check caches only 60s.
+            if force {
+                YangNet.invalidateCache(
+                    pathPrefix: "/api/update/ios")
+            }
             guard let info = try? await YangAPI.json(
-                    "/api/update/ios", cacheTTL: 3600),
+                    "/api/update/ios",
+                    cacheTTL: force ? 0 : 60),
                   let version = info["version"] as? String,
                   let urlText = info["url"] as? String,
                   let url = URL(string: urlText) else {
@@ -526,12 +534,15 @@ struct SettingsView: View {
             // No red dot: a tap re-checks and says so, instead
             // of doing nothing whether current or unreachable.
             updateStatus = "正在检查更新…"
-            checkForUpdate { newer in
+            checkForUpdate(force: true) { newer in
                 switch newer {
                 case .some(true):
-                    updateStatus = "发现新版本，点按版本号下载"
+                    updateStatus = "发现新版本 "
+                        + (availableUpdate?.version ?? "")
+                        + "，点按版本号下载"
                 case .some(false):
-                    updateStatus = "已是最新版本"
+                    updateStatus = "已是最新版本（"
+                        + versionText + "）"
                 case .none:
                     updateStatus = "检查失败，点按版本号重试"
                 }
