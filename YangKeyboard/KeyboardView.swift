@@ -1318,7 +1318,7 @@ private func loadClipboard() {
 guard actions.hasFullAccess else { return}
 let defaults = KBSettings.sharedDefaults()
 var history = defaults.stringArray(
-forKey: "yang-kb-clip-history")?? []
+forKey: "yang-kb-clip-history") ?? []
 if let current = UIPasteboard.general.string?
 .trimmingCharacters(in:.whitespacesAndNewlines),
 !current.isEmpty {
@@ -1423,7 +1423,7 @@ style:.continuous))
 
 private func loadCustomPhrases() {
 customPhrases = KBSettings.sharedDefaults()
-.stringArray(forKey: "yang-kb-phrases")?? []
+.stringArray(forKey: "yang-kb-phrases") ?? []
 }
 
 private func addPhrase(_ p: String) {

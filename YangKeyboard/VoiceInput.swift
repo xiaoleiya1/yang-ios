@@ -92,7 +92,7 @@ final class VoiceInput: ObservableObject {
                 "麦克风已被拒绝：系统设置 → YANG → 打开「麦克风」，或在 YANG 设置 → YANG 键盘点「语音授权」")
         case .undetermined:
             if #available(iOS 17.0, *) {
-                AVAudioApplication.shared
+                AVAudioApplication
                     .requestRecordPermission { [weak self] granted in
                         DispatchQueue.main.async {
                             guard let self else { return }
