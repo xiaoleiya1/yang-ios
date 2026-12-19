@@ -1124,8 +1124,8 @@ symbolKey(s)
 .frame(maxHeight:.infinity)
 }
 HStack(spacing: 6) {
-grayKey(text: symbolPage == 0? "#+=": "123") {
-symbolPage = symbolPage == 0? 1: 0
+grayKey(text: symbolPage == 0 ? "#+=" : "123") {
+symbolPage = symbolPage == 0 ? 1 : 0
 }
 .frame(width: 52)
 grayKey(text: "返回") { closePanel()}
@@ -1242,7 +1242,7 @@ Text(e)
 
 private var clipboardPanel: some View {
 Group {
-if!actions.hasFullAccess {
+if !actions.hasFullAccess {
 panelNotice(
 icon: "lock.fill",
 title: "剪贴板需要「允许完全访问」",
@@ -1360,7 +1360,7 @@ return VStack(spacing: 6) {
 panelHeader("常用语")
 ScrollView(showsIndicators: false) {
 LazyVStack(alignment:.leading, spacing: 8) {
-if!customPhrases.isEmpty {
+if !customPhrases.isEmpty {
 phraseSectionTitle("我的常用语")
 ForEach(customPhrases, id: \.self) { p in
 HStack(spacing: 8) {
@@ -1427,7 +1427,7 @@ customPhrases = KBSettings.sharedDefaults()
 }
 
 private func addPhrase(_ p: String) {
-guard!customPhrases.contains(p) else { return}
+guard !customPhrases.contains(p) else { return}
 customPhrases.insert(p, at: 0)
 customPhrases = Array(customPhrases.prefix(50))
 KBSettings.sharedDefaults().set(
