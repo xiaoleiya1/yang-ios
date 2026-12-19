@@ -3,10 +3,9 @@ import Foundation
 /// 简易拼音词库（离线、零网络，键盘扩展内存友好）。
 /// 两层：单字按音节、常用词按全拼。候选顺序：
 /// 常用词 → 单字 → 前缀音节首选字 → 双音节拼接。
-/// 6.3 起本文件只提供数据（音节表/词表/英文/
-/// 笔画），切分与候选由 ImeEngine 负责；下面的
-/// candidates/t9Candidates 为旧实现，已无调用方，
-/// 保留仅作对照，勿再接回 UI。
+/// 本文件只提供数据（音节表/词表/英文/笔画），
+/// 切分与候选由 ImeEngine 负责（7.1 已删旧候选
+/// 实现，只留一套引擎，避免重复逻辑）。
 enum PinyinLexicon {
 
     /// 音节 → 常用字（按常用度排序）。
@@ -143,7 +142,7 @@ enum PinyinLexicon {
         "xi": "西系喜习细希息洗席戏吸惜稀悉锡膝熄",
         "xia": "下夏虾瞎侠霞峡辖", "xian": "先线现县显险献限鲜闲贤弦陷仙",
         "xiang": "想向项相乡香像象享祥详翔巷", "xiao": "小笑校消效晓销萧宵孝啸",
-        "xie": "写谢些鞋协斜卸泄械蟹歇", "xin": "新心信辛欣馨鑫薪芯",
+        "xie": "谢写些鞋协斜卸泄械蟹歇", "xin": "新心信辛欣馨鑫薪芯",
         "xing": "行性形星兴幸醒型姓刑杏腥", "xiong": "熊胸雄凶匈",
         "xiu": "修秀休袖羞绣锈嗅", "xu": "需许续序虚绪徐蓄叙旭絮",
         "xuan": "选宣旋玄悬轩炫喧", "xue": "学雪血穴靴薛",
@@ -179,12 +178,12 @@ enum PinyinLexicon {
     /// 常用词（全拼 → 词），含门店高频词。
     static let words: [String: [String]] = [
         "rongyao": ["荣耀"], "shouji": ["手机"], "youhui": ["优惠"],
-        "guobu": ["国补", "国家补贴"], "jiage": ["价格"], "mendian": ["门店"],
+        "guobu": ["国补"], "guojiabutie": ["国家补贴"], "jiage": ["价格"], "mendian": ["门店"],
         "kehu": ["客户"], "weixin": ["微信"], "dianhua": ["电话"],
         "dizhi": ["地址"], "kucun": ["库存"], "xianhuo": ["现货"],
-        "dingjin": ["定金"], "fenqi": ["分期"], "yijiu": ["以旧换新"],
+        "dingjin": ["定金"], "fenqi": ["分期"], "yijiuhuanxin": ["以旧换新"],
         "baoxiu": ["保修"], "shouhou": ["售后"], "peijian": ["配件"],
-        "chongdian": ["充电", "充电器"], "shujuxian": ["数据线"],
+        "chongdian": ["充电"], "chongdianqi": ["充电器"], "shujuxian": ["数据线"],
         "pingban": ["平板"], "diannao": ["电脑"], "erji": ["耳机"],
         "shouhuan": ["手环"], "shoubiao": ["手表"], "xiangji": ["相机"],
         "pingmu": ["屏幕"], "dianchi": ["电池"], "neicun": ["内存"],
@@ -247,64 +246,53 @@ enum PinyinLexicon {
 
     /// 英文联想词（前缀匹配）。
     static let englishWords: [String] = [
-        "the", "and", "you", "that", "with", "have", "this",
-        "will", "your", "from", "they", "know", "want", "been",
-        "good", "much", "some", "time", "very", "when", "come",
-        "here", "just", "like", "long", "make", "many", "more",
-        "only", "over", "such", "take", "than", "them", "well",
-        "were", "hello", "thanks", "thank", "please", "sorry",
-        "yes", "okay", "today", "tomorrow", "morning", "night",
-        "phone", "price", "honor", "store", "good", "great",
-        "love", "happy", "birthday", "welcome", "bye",
-        "about", "after", "again", "also", "because",
-        "before", "being", "below", "between", "both",
-        "business", "buy", "call", "can", "change",
-        "check", "china", "chinese", "city", "close",
-        "color", "company", "computer", "could", "country",
-        "customer", "day", "delivery", "different", "discount",
-        "do", "does", "done", "down", "each", "early",
-        "easy", "even", "every", "example", "family",
-        "fast", "feel", "find", "first", "for", "free",
-        "friend", "full", "get", "give", "go", "going",
-        "got", "group", "help", "home", "how", "however",
-        "important", "in", "information", "into", "is",
-        "it", "just", "keep", "kind", "last", "later",
-        "leave", "left", "let", "life", "little", "look",
-        "looking", "made", "make", "man", "market",
-        "may", "me", "mean", "message", "might", "money",
-        "month", "more", "morning", "most", "much", "must",
-        "my", "name", "need", "never", "new", "next",
-        "night", "no", "not", "now", "number", "of",
-        "off", "offer", "office", "often", "old", "on",
-        "one", "online", "only", "open", "order", "other",
-        "our", "out", "over", "own", "part", "pay",
-        "payment", "people", "phone", "photo", "place",
-        "please", "point", "price", "problem", "product",
-        "program", "public", "put", "quality", "question",
-        "quick", "really", "receive", "right", "room",
-        "same", "say", "school", "see", "sell", "send",
-        "service", "set", "she", "should", "show", "small",
-        "so", "some", "something", "soon", "sorry", "still",
-        "stock", "store", "such", "support", "sure",
-        "system", "take", "talk", "tell", "than", "thank",
-        "thanks", "that", "the", "their", "them", "then",
-        "there", "these", "they", "thing", "think", "this",
-        "those", "though", "thought", "three", "through",
-        "time", "to", "today", "together", "tomorrow",
-        "too", "try", "turn", "two", "under", "until",
-        "up", "us", "use", "very", "video", "wait",
-        "want", "was", "way", "we", "week", "welcome",
-        "well", "were", "what", "when", "where", "which",
-        "while", "who", "why", "will", "with", "without",
-        "woman", "work", "world", "would", "write", "year",
-        "yes", "yet", "you", "young", "your", "address",
-        "apple", "battery", "camera", "charge", "charger",
-        "delivery", "discount", "display", "honor", "memory",
-        "model", "screen", "shipping", "storage", "warranty",
-        "wechat", "wifi", "hello", "great", "happy",
-        "beautiful", "careful", "cheaper", "expensive",
-        "original", "perfect", "popular", "powerful",
-        "receive", "remember", "special", "useful",
+        "the", "and", "you", "that", "with", "have",
+        "this", "will", "your", "from", "they", "know",
+        "want", "been", "good", "much", "some", "time",
+        "very", "when", "come", "here", "just", "like",
+        "long", "make", "many", "more", "only", "over",
+        "such", "take", "than", "them", "well", "were",
+        "hello", "thanks", "thank", "please", "sorry", "yes",
+        "ok", "okay", "today", "tomorrow", "morning", "night",
+        "phone", "price", "honor", "store", "great", "love",
+        "happy", "birthday", "welcome", "bye", "about", "after",
+        "again", "also", "because", "before", "being", "below",
+        "between", "both", "business", "buy", "call", "can",
+        "change", "check", "china", "chinese", "city", "close",
+        "color", "company", "computer", "could", "country", "customer",
+        "day", "delivery", "different", "discount", "do", "does",
+        "done", "down", "each", "early", "easy", "even",
+        "every", "example", "family", "fast", "feel", "find",
+        "first", "for", "free", "friend", "full", "get",
+        "give", "go", "going", "got", "group", "help",
+        "home", "how", "however", "important", "in", "information",
+        "into", "is", "it", "keep", "kind", "last",
+        "later", "leave", "left", "let", "life", "little",
+        "look", "looking", "made", "man", "market", "may",
+        "me", "mean", "message", "might", "money", "month",
+        "most", "must", "my", "name", "need", "never",
+        "new", "next", "no", "not", "now", "number",
+        "of", "off", "offer", "office", "often", "old",
+        "on", "one", "online", "open", "order", "other",
+        "our", "out", "own", "part", "pay", "payment",
+        "people", "photo", "place", "point", "problem", "product",
+        "program", "public", "put", "quality", "question", "quick",
+        "really", "receive", "right", "room", "same", "say",
+        "school", "see", "sell", "send", "service", "set",
+        "she", "should", "show", "small", "so", "something",
+        "soon", "still", "stock", "support", "sure", "system",
+        "talk", "tell", "their", "then", "there", "these",
+        "thing", "think", "those", "though", "thought", "three",
+        "through", "to", "together", "too", "try", "turn",
+        "two", "under", "until", "up", "us", "use",
+        "video", "wait", "was", "way", "we", "week",
+        "what", "where", "which", "while", "who", "why",
+        "without", "woman", "work", "world", "would", "write",
+        "year", "yet", "young", "address", "apple", "battery",
+        "camera", "charge", "charger", "display", "memory", "model",
+        "screen", "shipping", "storage", "warranty", "wechat", "wifi",
+        "beautiful", "careful", "cheaper", "expensive", "original", "perfect",
+        "popular", "powerful", "remember", "special", "useful",
     ]
 
     static let englishWordSet: Set<String> =
@@ -325,7 +313,7 @@ enum PinyinLexicon {
         11: "理第常做商望深清情接强雪",
         12: "最道喜短程湖就登黑智然超",
         13: "新想意感路福蓝群数照解话",
-        14: "歌管需精荣端算疑慢模端",
+        14: "歌管需精荣端算疑慢模",
         15: "德影横题靠增播暴潮鞋颜",
         16: "器醒整融糖激避壁输耀",
         17: "繁赢戴霞霜覆藏爵嚎",
@@ -333,120 +321,4 @@ enum PinyinLexicon {
         19: "疆攀爆",
         20: "耀魔警",
     ]
-
-    /// 拼音候选：composition 为小写字母串。
-    static func candidates(for composition: String) -> [String] {
-        let key = composition.lowercased()
-        guard !key.isEmpty else { return [] }
-        var result: [String] = []
-        func add(_ s: String) {
-            if !result.contains(s) { result.append(s) }
-        }
-        // 常用词（全拼精确 + 前缀）。
-        for w in words[key] ?? [] { add(w) }
-        if key.count >= 3 {
-            for (k, ws) in words where k.hasPrefix(key) && k != key {
-                for w in ws { add(w) }
-                if result.count >= 12 { break }
-            }
-        }
-        // 单字精确音节。
-        if let chars = syllables[key] {
-            for c in chars { add(String(c)) }
-        }
-        // 双音节拼接（nihao 类已由词表覆盖，这里兜底组合）。
-        if result.count < 8 && key.count >= 4 {
-            for split in 2..<(key.count) {
-                let a = String(key.prefix(split))
-                let b = String(key.dropFirst(split))
-                if let ca = syllables[a], let cb = syllables[b] {
-                    for x in ca.prefix(3) {
-                        for y in cb.prefix(2) {
-                            add(String(x) + String(y))
-                        }
-                    }
-                    break
-                }
-            }
-        }
-        // 前缀音节首选字（输入中途的联想）。
-        if syllables[key] == nil && key.count >= 2 {
-            for (k, chars) in syllables where k.hasPrefix(key) {
-                if let first = chars.first { add(String(first)) }
-                if result.count >= 16 { break }
-            }
-        }
-        return Array(result.prefix(24))
-    }
-
-    static func englishCandidates(for prefix: String) -> [String] {
-        let key = prefix.lowercased()
-        guard key.count >= 2 else { return [] }
-        var seen = Set<String>()
-        return englishWords.filter {
-            $0.hasPrefix(key) && $0 != key && seen.insert($0).inserted
-        }.prefix(8).map { $0 }
-    }
-
-    /// 九宫格（T9）候选：digits 为 2-9 数字串，按拼音
-    /// 字母的电话键编码匹配词库。顺序：常用词精确 →
-    /// 单字音节精确 → 常用词前缀 → 音节前缀首选字。
-    /// 例：64426 → 你好（nihao）；26 → 啊/安/把…类音节。
-    static func t9Candidates(for digits: String) -> [String] {
-        let key = digits.filter { ("2"..."9").contains($0) }
-        guard !key.isEmpty else { return [] }
-        func encode(_ pinyin: String) -> String {
-            var out = ""
-            for ch in pinyin {
-                switch ch {
-                case "a", "b", "c": out += "2"
-                case "d", "e", "f": out += "3"
-                case "g", "h", "i": out += "4"
-                case "j", "k", "l": out += "5"
-                case "m", "n", "o": out += "6"
-                case "p", "q", "r", "s": out += "7"
-                case "t", "u", "v": out += "8"
-                case "w", "x", "y", "z": out += "9"
-                default: break
-                }
-            }
-            return out
-        }
-        var result: [String] = []
-        func add(_ s: String) {
-            if !result.contains(s) { result.append(s) }
-        }
-        // 常用词精确匹配（整词拼音编码 == 数字串）。
-        for (pinyin, ws) in words.sorted(by: { $0.key < $1.key })
-        where encode(pinyin) == key {
-            for w in ws { add(w) }
-        }
-        // 单字音节精确匹配。
-        for (pinyin, chars) in syllables.sorted(by: { $0.key < $1.key })
-        where encode(pinyin) == key {
-            for c in chars { add(String(c)) }
-            if result.count >= 24 { break }
-        }
-        // 常用词前缀（还没打完的联想）。
-        if key.count >= 3 {
-            for (pinyin, ws) in words.sorted(by: { $0.key < $1.key })
-            where encode(pinyin).hasPrefix(key)
-                && encode(pinyin) != key {
-                for w in ws { add(w) }
-                if result.count >= 24 { break }
-            }
-        }
-        // 音节前缀首选字（打字中途兜底有候选）。
-        if result.count < 12 {
-            for (pinyin, chars) in syllables.sorted(by: { $0.key < $1.key })
-            where encode(pinyin).hasPrefix(key)
-                && encode(pinyin) != key {
-                if let first = chars.first {
-                    add(String(first))
-                }
-                if result.count >= 24 { break }
-            }
-        }
-        return Array(result.prefix(24))
-    }
 }

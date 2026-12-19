@@ -6,9 +6,9 @@ import WebKit
 /// 浅灰底 + 白键（圆角 10、轻阴影）+ 灰功能键，
 /// 深色模式适配；默认九宫格（T9），可切 26 键拼音 /
 /// 英文 26 键（键盘选择面板，持久化）。
-/// 工具栏默认只放少数白色圆形图标按钮（左上展开 +
-/// Y 标识 + 语音/表情/剪贴板 + 右侧收起），可在
-/// 「定制工具栏」里勾选增减，持久化到 App Group。
+/// 工具栏固定：Y 标识展开功能 + 语音/表情/剪贴板
+/// + 右侧收起；每个功能只有一个入口，功能面板
+/// 两页不重复、也不与工具栏重复（7.1 去重复）。
 /// 左上按钮展开 4×2 大卡功能面板，再点收回键盘。
 ///
 /// 输入上屏链路（6.3 新引擎 ImeEngine）：
@@ -53,59 +53,8 @@ enum KBLayout: String, CaseIterable {
 
 enum KBPanel: Equatable {
     case feature, emoji, clipboard, phrases, handwriting
-    case voice, settings, keyboardSelect, customize, numbers
+    case voice, settings, keyboardSelect, numbers
     case candidates
-}
-
-enum KBOneHand: String, CaseIterable {
-    case none, left, right
-    var label: String {
-        switch self {
-        case .none: return "全宽"
-        case .left: return "靠左"
-        case .right: return "靠右"
-        }
-    }
-}
-
-/// 可增减的工具栏工具（定制工具栏勾选，顺序固定）。
-enum KBTool: String, CaseIterable {
-    case voice, emoji, clipboard, phrases, handwriting
-    case keyboardSelect, home, remote, drive, honor
-    case accounting, settings
-
-    var label: String {
-        switch self {
-        case .voice: return "语音"
-        case .emoji: return "表情"
-        case .clipboard: return "剪贴板"
-        case .phrases: return "常用语"
-        case .handwriting: return "手写找字"
-        case .keyboardSelect: return "键盘选择"
-        case .home: return "主页"
-        case .remote: return "远程"
-        case .drive: return "网盘"
-        case .honor: return "荣耀"
-        case .accounting: return "记账"
-        case .settings: return "键盘设置"
-        }
-    }
-    var symbol: String {
-        switch self {
-        case .voice: return "mic.fill"
-        case .emoji: return "face.smiling"
-        case .clipboard: return "doc.on.clipboard"
-        case .phrases: return "text.bubble"
-        case .handwriting: return "pencil.and.scribble"
-        case .keyboardSelect: return "keyboard"
-        case .home: return "house.fill"
-        case .remote: return "display"
-        case .drive: return "externaldrive.fill"
-        case .honor: return "storefront.fill"
-        case .accounting: return "yensign.circle.fill"
-        case .settings: return "slider.horizontal.3"
-        }
-    }
 }
 
 /// 键盘设置，存 App Group 与主 App 共享
@@ -117,61 +66,35 @@ final class KBSettings: ObservableObject {
     @Published var height: Double {
         didSet { defaults.set(height, forKey: "yang-kb-height") }
     }
-    @Published var oneHand: KBOneHand {
-        didSet {
-            defaults.set(oneHand.rawValue,
-                         forKey: "yang-kb-onehand")
-        }
-    }
-    @Published var floating: Bool {
-        didSet {
-            defaults.set(floating, forKey: "yang-kb-floating")
-        }
-    }
-    /// 默认九宫格；用户在键盘选择里改过才变。
+    /// 默认九宫格；用户在键盘选择里改过才变，持久化。
     @Published var layout: KBLayout {
         didSet {
             defaults.set(layout.rawValue,
                          forKey: "yang-kb-layout")
+            if layout != .english {
+                lastChineseLayout = layout
+                defaults.set(layout.rawValue,
+                             forKey: "yang-kb-layout-zh")
+            }
         }
     }
-    /// 工具栏显示哪些工具（默认语音/表情/剪贴板）。
-    @Published var toolbarTools: [KBTool] {
-        didSet {
-            defaults.set(toolbarTools.map(\.rawValue),
-                         forKey: "yang-kb-toolbar-tools")
-        }
-    }
+    /// 中/英切换回来时恢复的中文键盘（九宫格/26键），
+    /// 不再一律跳回九宫格。
+    private(set) var lastChineseLayout: KBLayout
 
     init() {
         defaults = UserDefaults(suiteName: Self.suite) ?? .standard
         let h = defaults.double(forKey: "yang-kb-height")
         height = h >= 250 && h <= 390 ? h : 308
-        oneHand = KBOneHand(
-            rawValue: defaults.string(
-                forKey: "yang-kb-onehand") ?? "") ?? .none
-        floating = defaults.bool(forKey: "yang-kb-floating")
         layout = KBLayout(
             rawValue: defaults.string(
                 forKey: "yang-kb-layout") ?? "") ?? .t9
-        if let saved = defaults.stringArray(
-            forKey: "yang-kb-toolbar-tools") {
-            toolbarTools = KBTool.allCases.filter {
-                saved.contains($0.rawValue)
-            }
-        } else {
-            toolbarTools = [.voice, .emoji, .clipboard]
-        }
-    }
-
-    func toggleTool(_ tool: KBTool) {
-        if toolbarTools.contains(tool) {
-            toolbarTools.removeAll { $0 == tool }
-        } else {
-            toolbarTools = KBTool.allCases.filter {
-                toolbarTools.contains($0) || $0 == tool
-            }
-        }
+        let savedZh = KBLayout(
+            rawValue: defaults.string(
+                forKey: "yang-kb-layout-zh") ?? "")
+        lastChineseLayout = (savedZh != nil
+            && savedZh != .english) ? savedZh!
+            : (layout != .english ? layout : .t9)
     }
 
     static func sharedDefaults() -> UserDefaults {
@@ -252,7 +175,6 @@ struct KeyboardView: View {
     @State private var voiceReview: String?
     @State private var voiceOriginal = ""
     @State private var voiceUseCorrected = true
-    @State private var voicePunctuation = true
     @State private var voiceReplacements: [(String, String)] = []
     @State private var lastVoiceDiagAt = Date.distantPast
     @State private var lastHapticAt = Date.distantPast
@@ -283,18 +205,17 @@ struct KeyboardView: View {
         imeResult.candidates
     }
 
+    /// 展示用候选：组字串本身已在左侧切分胶囊
+    /// （点它上屏原文），候选里不再重复放一条。
+    private var displayCandidates: [ImeCandidate] {
+        let shown = candidates.filter { $0.kind != .raw }
+        return shown.isEmpty ? candidates : shown
+    }
+
     var body: some View {
         GeometryReader { geo in
             let totalW = geo.size.width
-            let contentW: CGFloat = settings.floating
-                ? min(totalW - 16, 430)
-                : settings.oneHand == .none
-                    ? totalW : totalW * 0.84
-            let alignment: Alignment = settings.floating
-                ? .center
-                : settings.oneHand == .left ? .leading
-                : settings.oneHand == .right ? .trailing : .center
-            ZStack(alignment: alignment) {
+            ZStack {
                 KBColor.background
                 VStack(spacing: 5) {
                     topBar
@@ -308,15 +229,11 @@ struct KeyboardView: View {
                 .animation(.spring(response: 0.32,
                                    dampingFraction: 0.86),
                            value: panelID)
-                .padding(.horizontal, settings.floating ? 10 : 6)
-                .padding(.vertical, settings.floating ? 8 : 5)
-                .frame(width: contentW,
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .frame(width: totalW,
                        height: CGFloat(settings.height))
                 .background(KBColor.background)
-                .clipShape(RoundedRectangle(
-                    cornerRadius: settings.floating ? 24 : 0,
-                    style: .continuous))
-                .padding(.horizontal, settings.floating ? 8 : 0)
                 // 语音采集隐藏 WebView：挂在层级里
                 // getUserMedia 才可能工作，2×2 近透明、
                 // 不接点击。
@@ -374,7 +291,6 @@ struct KeyboardView: View {
         case .voice: return "voice"
         case .settings: return "settings"
         case .keyboardSelect: return "keyboardSelect"
-        case .customize: return "customize"
         case .numbers: return "numbers"
         case .candidates: return "candidates"
         }
@@ -388,13 +304,15 @@ struct KeyboardView: View {
                 listeningBar
                     .transition(.opacity.combined(
                         with: .offset(y: 6)))
+            } else if composing || panel == .candidates {
+                // 组字优先：选一段后剩余组字的候选
+                // 不能被联想栏遮住。
+                candidateBar
+                    .transition(.opacity.combined(
+                        with: .offset(y: 6)))
             } else if showAssociations, panel == nil,
                       !associations.isEmpty {
                 associationBar
-                    .transition(.opacity.combined(
-                        with: .offset(y: 6)))
-            } else if composing || panel == .candidates {
-                candidateBar
                     .transition(.opacity.combined(
                         with: .offset(y: 6)))
             } else {
@@ -428,38 +346,41 @@ struct KeyboardView: View {
     // MARK: - 工具栏（白色圆形图标，默认少数）
 
     private var toolbar: some View {
+        // 固定工具栏，不再定制：展开功能只有一个
+        // 入口（Y 标识），语音/表情/剪贴板只在这里，
+        // 功能面板里不再重复放这三个。
         HStack(spacing: 8) {
-            circleButton(
-                symbol: panel == .feature
-                    ? "chevron.down" : "chevron.up",
-                label: panel == .feature
-                    ? "收回键盘" : "展开功能") {
-                togglePanel(.feature)
-            }
             Button {
                 togglePanel(.feature)
             } label: {
                 YangMark(size: 34)
                     .clipShape(Circle())
                     .frame(width: 36, height: 36)
+                    .overlay(Circle().stroke(
+                        panel == .feature
+                            ? KBColor.accent : .clear,
+                        lineWidth: 2))
                     .contentShape(Circle())
             }
             .buttonStyle(KBKeyButtonStyle())
-            .accessibilityLabel("YANG 功能")
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(settings.toolbarTools, id: \.self) {
-                        tool in
-                        circleButton(
-                            symbol: tool.symbol,
-                            label: tool.label,
-                            active: isActive(tool)) {
-                            runTool(tool)
-                        }
-                    }
-                }
-                .padding(.vertical, 1)
+            .accessibilityLabel(
+                panel == .feature ? "收回键盘" : "展开功能")
+            circleButton(symbol: "mic.fill", label: "语音",
+                         active: panel == .voice) {
+                togglePanel(.voice)
             }
+            circleButton(symbol: "face.smiling",
+                         label: "表情",
+                         active: panel == .emoji) {
+                togglePanel(.emoji)
+            }
+            circleButton(symbol: "doc.on.clipboard",
+                         label: "剪贴板",
+                         active: panel == .clipboard) {
+                togglePanel(.clipboard)
+                loadClipboard()
+            }
+            Spacer(minLength: 0)
             if actions.needsSwitchKey {
                 circleButton(symbol: "globe",
                              label: "切换键盘") {
@@ -499,37 +420,6 @@ struct KeyboardView: View {
         .accessibilityLabel(label)
     }
 
-    private func isActive(_ tool: KBTool) -> Bool {
-        switch tool {
-        case .voice: return panel == .voice
-        case .emoji: return panel == .emoji
-        case .clipboard: return panel == .clipboard
-        case .phrases: return panel == .phrases
-        case .handwriting: return panel == .handwriting
-        case .keyboardSelect: return panel == .keyboardSelect
-        case .settings: return panel == .settings
-        default: return false
-        }
-    }
-
-    private func runTool(_ tool: KBTool) {
-        switch tool {
-        case .voice: togglePanel(.voice)
-        case .emoji: togglePanel(.emoji)
-        case .clipboard:
-            togglePanel(.clipboard); loadClipboard()
-        case .phrases: togglePanel(.phrases)
-        case .handwriting: togglePanel(.handwriting)
-        case .keyboardSelect: togglePanel(.keyboardSelect)
-        case .settings: togglePanel(.settings)
-        case .home: actions.openURL("yang://home")
-        case .remote: actions.openURL("yang://remote")
-        case .drive: actions.openURL("yang://drive")
-        case .honor: actions.openURL("yang://honor")
-        case .accounting: actions.openURL("yang://accounting")
-        }
-    }
-
     private func togglePanel(_ target: KBPanel) {
         if panel == .voice && target != .voice { voice.cancel() }
         panel = panel == target ? nil : target
@@ -537,7 +427,8 @@ struct KeyboardView: View {
 
     private func closePanel() {
         if panel == .voice { voice.cancel() }
-        voiceReview = nil
+        // 语音草稿不随关面板丢弃：留在大字面板，
+        // 由上屏/重说/放弃明确处理。
         panel = nil
     }
 
@@ -660,7 +551,7 @@ struct KeyboardView: View {
                         }
                         Divider().frame(height: 22)
                     }
-                    ForEach(Array(result.candidates
+                    ForEach(Array(displayCandidates
                         .enumerated()), id: \.element.id) {
                         item in
                         candidateChip(item.element,
@@ -727,7 +618,8 @@ struct KeyboardView: View {
                     columns: [GridItem(
                         .adaptive(minimum: 64), spacing: 6)],
                     spacing: 6) {
-                    ForEach(Array(candidates.enumerated()),
+                    ForEach(Array(displayCandidates
+                        .enumerated()),
                             id: \.element.id) { item in
                         Button {
                             pickCandidate(item.element)
@@ -769,10 +661,10 @@ struct KeyboardView: View {
                 .animation(.easeOut(duration: 0.08),
                            value: voice.level)
             waveformBars(height: 26)
-            Text(voice.transcript.isEmpty
+            Text(voiceDisplayText.isEmpty
                  ? (voice.state == .starting
                     ? "启动中…" : "正在听…")
-                 : voice.transcript)
+                 : voiceDisplayText)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(KBColor.text)
                 .lineLimit(1)
@@ -837,7 +729,9 @@ struct KeyboardView: View {
         }
         if settings.layout != .english {
             lastCommitted = cand.text
-            showAssociations = true
+            // 还有剩余组字时继续出候选，不切联想。
+            showAssociations = composition.isEmpty
+                && t9Digits.isEmpty
         }
         // 候选网格里选完最后一段自动收回键盘。
         if panel == .candidates, !composing {
@@ -908,7 +802,6 @@ struct KeyboardView: View {
         case .candidates: candidateGridPanel
         case .feature: featurePanel
         case .keyboardSelect: keyboardSelectPanel
-        case .customize: customizePanel
         case .numbers: numberKeys
         case .emoji: emojiPanel
         case .clipboard: clipboardPanel
@@ -947,23 +840,22 @@ struct KeyboardView: View {
     private var featurePanel: some View {
         // 两页 4x2：左右滑 / 点页点 / 点边缘箭头翻页。
         // 旧版只有一页 + 静态页点，所以滑不动。
+        // 两页不重复、也不与工具栏（语音/表情/
+        // 剪贴板）重复：每个功能只有一个入口。
         let pages: [[(String, String, String)]] = [
-            [("mic.fill", "语音", "voice"),
-             ("face.smiling", "表情", "emoji"),
-             ("keyboard", "键盘", "keyboardSelect"),
-             ("slider.horizontal.3", "工具栏", "customize"),
-             ("doc.on.clipboard", "剪贴板", "clipboard"),
-             ("text.bubble", "常用语", "phrases"),
+            [("text.bubble", "常用语", "phrases"),
              ("pencil.and.scribble", "手写", "handwriting"),
-             ("house.fill", "主页", "home")],
-            [("display", "远程", "remote"),
+             ("keyboard", "键盘", "keyboardSelect"),
+             ("house.fill", "主页", "home"),
+             ("display", "远程", "remote"),
              ("externaldrive.fill", "网盘", "drive"),
              ("storefront.fill", "荣耀", "honor"),
-             ("yensign.circle.fill", "记账", "accounting"),
-             ("slider.horizontal.3", "设置", "settings"),
-             ("number", "符号", "numbers"),
-             ("keyboard", "键盘", "keyboardSelect"),
-             ("house.fill", "主页", "home")],
+             ("yensign.circle.fill", "记账", "accounting")],
+            [("slider.horizontal.3", "设置", "settings"),
+             ("doc.text", "复制诊断", "diag"),
+             ("lock.shield", "授权", "auth"),
+             ("waveform", "系统听写", "dictation"),
+             ("trash", "清空学习", "clearLearn")],
         ]
         return VStack(spacing: 8) {
             HStack(spacing: 8) {
@@ -1058,15 +950,21 @@ struct KeyboardView: View {
 
     private func runFeature(_ id: String) {
         switch id {
-        case "voice": openPanel(.voice)
-        case "emoji": openPanel(.emoji)
         case "keyboardSelect": openPanel(.keyboardSelect)
-        case "customize": openPanel(.customize)
-        case "clipboard": openPanel(.clipboard)
         case "phrases": openPanel(.phrases)
         case "handwriting": openPanel(.handwriting)
         case "settings": openPanel(.settings)
-        case "numbers": openPanel(.numbers)
+        case "diag":
+            if actions.hasFullAccess {
+                UIPasteboard.general.string =
+                    "YANG键盘诊断\n" + KBDiag.summary()
+            }
+            haptic()
+        case "auth": actions.openURL("yang://keyboard")
+        case "dictation": actions.nextKeyboard()
+        case "clearLearn":
+            ImeEngine.shared.clearLearning()
+            haptic()
         case "home": actions.openURL("yang://home")
         case "remote": actions.openURL("yang://remote")
         case "drive": actions.openURL("yang://drive")
@@ -1148,55 +1046,6 @@ struct KeyboardView: View {
         }
     }
 
-    // MARK: - 定制工具栏（勾选增减，持久化）
-
-    private var customizePanel: some View {
-        VStack(spacing: 6) {
-            panelHeader("定制工具栏")
-            ScrollView(showsIndicators: false) {
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(
-                        .flexible(), spacing: 8), count: 3),
-                    spacing: 8) {
-                    ForEach(KBTool.allCases, id: \.self) { tool in
-                        let selected = settings.toolbarTools
-                            .contains(tool)
-                        Button {
-                            settings.toggleTool(tool)
-                            haptic()
-                        } label: {
-                            VStack(spacing: 5) {
-                                Image(systemName: tool.symbol)
-                                    .font(.system(
-                                        size: 19,
-                                        weight: .medium))
-                                Text(tool.label)
-                                    .font(.footnote)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
-                            }
-                            .foregroundStyle(selected
-                                ? Color.white : KBColor.text)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 58)
-                            .background(
-                                selected ? KBColor.accent
-                                    : KBColor.keyWhite,
-                                in: RoundedRectangle(
-                                    cornerRadius: 14,
-                                    style: .continuous))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(KBKeyButtonStyle())
-                        .accessibilityLabel(
-                            "\(tool.label)\(selected ? "已显示" : "未显示")")
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-        }
-    }
-
     // MARK: - 九宫格（默认，图2式）
     // 左列标点灰键，中间 3×3 白键（数字小字右上角），
     // 右列删除/重输/表情灰键，底行符号/123/空格/中英/换行。
@@ -1244,8 +1093,8 @@ struct KeyboardView: View {
                         composition = ""
                     }
                     .frame(maxHeight: .infinity)
-                    grayKey(symbol: "face.smiling") {
-                        openPanel(.emoji)
+                    grayKey(text: "、") {
+                        insertPunctuation("、")
                     }
                     .frame(maxHeight: .infinity)
                 }
@@ -1265,6 +1114,7 @@ struct KeyboardView: View {
             onTap: {
                 haptic()
                 if digit == "1" {
+                    symbolPage = 1
                     openPanel(.numbers)
                 } else if t9Digits.count < 48 {
                     t9Digits += digit
@@ -1433,13 +1283,14 @@ struct KeyboardView: View {
         }
     }
 
-    // MARK: - 底行：符号 | 123 | 空格（麦克风）| 中/英 | 换行
+    // MARK: - 底行：123 | 空格（麦克风）| 中/英 | 换行
+    // （符号在九宫格 1 键 / 数字面板 #+=，底行
+    // 不再放重复的「符号」键，空格更宽。）
 
     private var bottomRow: some View {
         HStack(spacing: 6) {
-            grayKey(text: "符号") { openPanel(.numbers) }
-                .frame(width: 52)
             Button {
+                symbolPage = 0
                 openPanel(.numbers)
             } label: {
                 Text("123")
@@ -1463,7 +1314,7 @@ struct KeyboardView: View {
                 haptic()
                 clearComposition()
                 settings.layout = settings.layout == .english
-                    ? .t9 : .english
+                    ? settings.lastChineseLayout : .english
             }
             .frame(width: 52)
             grayKey(text: actions.returnLabel) {
@@ -1535,7 +1386,7 @@ struct KeyboardView: View {
         if raw.isEmpty { return "" }
         var text = voiceUseCorrected
             ? VoiceCorrector.correct(
-                raw, addPunctuation: voicePunctuation)
+                raw, addPunctuation: true)
             : raw
         for (from, to) in voiceReplacements {
             text = text.replacingOccurrences(
@@ -1547,7 +1398,7 @@ struct KeyboardView: View {
     private func finalVoiceText(_ raw: String) -> String {
         var text = voiceUseCorrected
             ? VoiceCorrector.correct(
-                raw, addPunctuation: voicePunctuation)
+                raw, addPunctuation: true)
             : raw.trimmingCharacters(
                 in: .whitespacesAndNewlines)
         for (from, to) in voiceReplacements {
@@ -1581,7 +1432,11 @@ struct KeyboardView: View {
                 lastCommitted = final
                 showAssociations = true
                 if panel == .voice { panel = nil }
-            } else if case .denied = voice.state {
+            } else {
+                // 没听清不静默：打开语音面板说人话，
+                // 草稿（若有）保留可重说。
+                voice.showNotice(
+                    "没听清，再试一次，或点下面在 YANG 里录。")
                 panel = .voice
             }
         }
@@ -1593,9 +1448,9 @@ struct KeyboardView: View {
             let raw = text.trimmingCharacters(
                 in: .whitespacesAndNewlines)
             if raw.isEmpty {
-                if case .denied = voice.state {
-                    panel = .voice
-                }
+                voice.showNotice(
+                    "没听清，再试一次，或点下面在 YANG 里录。")
+                panel = .voice
                 return
             }
             voiceOriginal = raw
@@ -1604,7 +1459,7 @@ struct KeyboardView: View {
     }
 
     /// 语音实时大字面板：输入框上方同区显示正在
-    /// 说的内容 + 波形 + 一键修正/原文/标点/重说/
+    /// 说的内容 + 波形 + 看原文/重说/放弃/
     /// 上屏；同音备选点选替换。无长说明。
     private var voiceLivePanel: some View {
         let alts = VoiceCorrector.alternatives(
@@ -1673,28 +1528,25 @@ struct KeyboardView: View {
                 .frame(height: 32)
             }
             HStack(spacing: 7) {
-                voiceChip(voiceUseCorrected ? "修正" : "原文",
-                          active: voiceUseCorrected) {
+                // 默认修正+标点，不堆开关；只留一键
+                // 切回原文对照。
+                voiceChip(voiceUseCorrected ? "看原文" : "用修正",
+                          active: false) {
                     voiceUseCorrected.toggle()
                     if voiceReview != nil {
                         voiceReview = voiceUseCorrected
                             ? VoiceCorrector.correct(
                                 voiceOriginal,
-                                addPunctuation:
-                                    voicePunctuation)
+                                addPunctuation: true)
                             : voiceOriginal
                     }
                 }
-                voiceChip("标点", active: voicePunctuation) {
-                    voicePunctuation.toggle()
-                    if let review = voiceReview {
-                        voiceReview = voicePunctuation
-                            ? VoiceCorrector.correct(
-                                review,
-                                addPunctuation: true)
-                            : review.trimmingCharacters(
-                                in: CharacterSet(
-                                    charactersIn: "。？！"))
+                if voiceReview != nil {
+                    voiceChip("放弃", active: false) {
+                        haptic()
+                        voiceReview = nil
+                        voiceReplacements = []
+                        if panel == .voice { panel = nil }
                     }
                 }
                 voiceChip("重说", active: false) {
@@ -1763,7 +1615,7 @@ let pages: [[String]] = [
 ["-", "/", "：", "；", "（", "）", "¥", "＆", "＠", "＂"],
 ["。", "，", "、", "？", "！", "…", "·", "～", "《", "》"],
 ]
-let symbols = ["", "｛", "｝", "＃", "％",
+let symbols = ["｛", "｝", "＃", "％",
 "＾", "＊", "＋", "＝", "＿", "＼", "｜",
 "＜", "＞", "＄", "€", "£", "°", "℃",
 "①", "②", "③", "★", "☆", "♥", "✓", "→", "←"]
@@ -1855,10 +1707,17 @@ let categories: [(String, [String])] = [
 "🚗", "✈️", "🚄", "☀️", "🌙", "⭐", "🌈",
 "❄️", "🌧️", "🍎", "🍔", "🍺", "🎂", "⚽"]),
 ]
+// 跨分类去重：常用里有的，脸/手势里不再重复。
+let dedupedCategories: [(String, [String])] = {
+var seen = Set<String>()
+return categories.map { cat in
+(cat.0, cat.1.filter { seen.insert($0).inserted })
+}
+}()
 return VStack(spacing: 6) {
 HStack(spacing: 6) {
-ForEach(categories.indices, id: \.self) { i in
-Button(categories[i].0) { emojiCategory = i}
+ForEach(dedupedCategories.indices, id: \.self) { i in
+Button(dedupedCategories[i].0) { emojiCategory = i}
 .font(.footnote.weight(.semibold))
 .foregroundStyle(emojiCategory == i
 ? Color.white: KBColor.text)
@@ -1887,7 +1746,7 @@ LazyVGrid(
 columns: Array(repeating: GridItem(
 .flexible(), spacing: 4), count: 8),
 spacing: 4) {
-ForEach(categories[emojiCategory].1,
+ForEach(dedupedCategories[emojiCategory].1,
 id: \.self) { e in
 Button {
 haptic()
@@ -2047,7 +1906,9 @@ KBColor.secondary)
 }
 ForEach(presets, id: \.0) { section in
 phraseSectionTitle(section.0)
-ForEach(section.1, id: \.self) { p in
+ForEach(section.1.filter {
+!customPhrases.contains($0)
+}, id: \.self) { p in
 phraseButton(p)
 }
 }
@@ -2122,10 +1983,17 @@ customPhrases, forKey: "yang-kb-phrases")
             }
             return out
         }()
-        let byPinyin = lookupPinyin.isEmpty
+        let byPinyinRaw = lookupPinyin.isEmpty
             ? [] : ImeEngine.shared
                 .pinyinCandidates(for: lookupPinyin)
                 .candidates.map(\.text)
+        // 拼音候选与笔画候选合并去重，不重复显示。
+        let byPinyin: [String] = {
+            var seen = Set<String>()
+            return (byPinyinRaw + byStroke).filter {
+                seen.insert($0).inserted
+            }
+        }()
         return HStack(spacing: 8) {
             VStack(spacing: 6) {
                 ZStack {
@@ -2220,7 +2088,7 @@ customPhrases, forKey: "yang-kb-phrases")
                         columns: Array(repeating: GridItem(
                             .flexible(), spacing: 4), count: 6),
                         spacing: 4) {
-                        ForEach(byPinyin + byStroke,
+                        ForEach(byPinyin,
                                 id: \.self) { ch in
                             Button {
                                 haptic()
@@ -2336,8 +2204,8 @@ customPhrases, forKey: "yang-kb-phrases")
                     .foregroundStyle(voice.isListening
                                      ? Color.red
                                      : KBColor.secondary)
-                if !voice.transcript.isEmpty {
-                    Text(voice.transcript)
+                if !voiceDisplayText.isEmpty {
+                    Text(voiceDisplayText)
                         .font(.body)
                         .foregroundStyle(KBColor.text)
                         .multilineTextAlignment(.center)
@@ -2373,14 +2241,9 @@ customPhrases, forKey: "yang-kb-phrases")
                         .contentShape(Capsule())
                 }
                 .buttonStyle(KBKeyButtonStyle())
-                HStack(spacing: 8) {
-                    smallPanelButton("授权") {
-                        actions.openURL("yang://keyboard")
-                    }
-                    smallPanelButton("系统听写") {
-                        actions.nextKeyboard()
-                    }
-                }
+                Text("系统语音识别 · 离线模型未接入")
+                    .font(.caption2)
+                    .foregroundStyle(KBColor.secondary)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 4)
@@ -2391,120 +2254,49 @@ customPhrases, forKey: "yang-kb-phrases")
         .onAppear { voiceModels.refresh() }
     }
 
-    // MARK: - 键盘设置（布局 / 高度 / 单手 / 悬浮）
+    // MARK: - 键盘设置（只留高度，默认好用）
+    // 布局在「键盘选择」一个入口；工具栏固定；
+    // 单手/悬浮/定制已砍，不堆设置。
 
     private var settingsPanel: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 14) {
-                panelHeader("键盘设置")
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("键盘布局")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(KBColor.text)
-                    Picker("键盘布局",
-                           selection: $settings.layout) {
-                        ForEach(KBLayout.allCases, id: \.self) {
-                            Text($0.label).tag($0)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                }
-                Button {
-                    openPanel(.customize)
-                } label: {
-                    HStack {
-                        Image(systemName: "slider.horizontal.3")
-                        Text("定制工具栏")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.footnote)
-                    }
-                    .foregroundStyle(KBColor.text)
-                    .padding(.horizontal, 14)
-                    .frame(height: 46)
-                    .background(KBColor.keyWhite,
-                                in: RoundedRectangle(
-                                    cornerRadius: 14,
-                                    style: .continuous))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("键盘高度")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(KBColor.text)
-                        Spacer()
-                        Text("\(Int(settings.height))")
-                            .font(.footnote)
-                            .foregroundStyle(KBColor.secondary)
-                    }
-                    Slider(value: Binding(
-                        get: { settings.height },
-                        set: { value in
-                            settings.height = value
-                            actions.setHeight(value)
-                        }), in: 258...386, step: 4)
-                        .tint(KBColor.accent)
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("单手模式")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(KBColor.text)
-                    Picker("单手模式", selection: $settings.oneHand) {
-                        ForEach(KBOneHand.allCases, id: \.self) {
-                            Text($0.label).tag($0)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                }
+        VStack(alignment: .leading, spacing: 14) {
+            panelHeader("键盘设置")
+            VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("悬浮样式")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(KBColor.text)
-                    }
+                    Text("键盘高度")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(KBColor.text)
                     Spacer()
-                    Toggle("", isOn: $settings.floating)
-                        .labelsHidden()
-                        .tint(KBColor.accent)
-                }
-                HStack(spacing: 6) {
-                    Image(systemName: actions.hasFullAccess
-                          ? "checkmark.circle.fill" : "lock.fill")
-                        .foregroundStyle(actions.hasFullAccess
-                            ? KBColor.accent : KBColor.secondary)
-                    Text(actions.hasFullAccess
-                         ? "完全访问已开启"
-                         : "完全访问未开启")
+                    Text("\(Int(settings.height))")
                         .font(.footnote)
                         .foregroundStyle(KBColor.secondary)
                 }
-                HStack {
-                    Text(KBDiag.summary()
-                        .replacingOccurrences(
-                            of: "\n", with: " · "))
-                        .font(.caption2)
-                        .foregroundStyle(KBColor.secondary)
-                        .lineLimit(2)
-                    Spacer()
-                    Button("复制诊断") {
-                        if actions.hasFullAccess {
-                            UIPasteboard.general.string =
-                                "YANG键盘诊断\n"
-                                + KBDiag.summary()
-                        }
-                        haptic()
-                    }
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(KBColor.accent)
-                    .buttonStyle(.plain)
-                }
+                Slider(value: Binding(
+                    get: { settings.height },
+                    set: { value in
+                        settings.height = value
+                        actions.setHeight(value)
+                    }), in: 258...386, step: 4)
+                    .tint(KBColor.accent)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
+            HStack(spacing: 6) {
+                Image(systemName: actions.hasFullAccess
+                      ? "checkmark.circle.fill" : "lock.fill")
+                    .foregroundStyle(actions.hasFullAccess
+                        ? KBColor.accent : KBColor.secondary)
+                Text(actions.hasFullAccess
+                     ? "完全访问已开启"
+                     : "完全访问未开启（语音/剪贴板需要）")
+                    .font(.footnote)
+                    .foregroundStyle(KBColor.secondary)
+            }
+            Text("YANG 键盘 7.1")
+                .font(.caption2)
+                .foregroundStyle(KBColor.secondary)
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
     }
 
     private func panelNotice(icon: String, title: String,

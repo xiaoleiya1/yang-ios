@@ -77,6 +77,8 @@ final class ImeEngine {
         /// exact=词/音节精确；tail=未打完尾音节；
         /// initial=简拼首字母。整句路径质量取最低。
         var quality: Int // 2 exact, 1 tail, 0 initial
+        var isWord: Bool = false
+        var isRare: Bool = false
     }
 
     // MARK: 词库索引（懒构建一次，扩展内存友好）
@@ -224,12 +226,20 @@ final class ImeEngine {
         defaults.set(userCounts, forKey: Self.userDictKey)
     }
 
+    /// 清空学习词频（功能面板唯一入口）。
+    func clearLearning() {
+        userCounts = [:]
+        let defaults = UserDefaults(
+            suiteName: "group.com.yang.workbench") ?? .standard
+        defaults.removeObject(forKey: Self.userDictKey)
+    }
+
     private func learnBonus(code: String, text: String)
         -> Double {
         let exact = userCounts["\(code)|\(text)"] ?? 0
         let anyCode = userCounts["|\(text)"] ?? 0
-        return min(180, Double(exact) * 30)
-            + min(60, Double(anyCode) * 8)
+        return min(220, Double(exact) * 45)
+            + min(80, Double(anyCode) * 10)
     }
 
     // MARK: 通用 DP 最佳路径
@@ -241,6 +251,8 @@ final class ImeEngine {
         var score: Double
         var quality: Int
         var edges: Int
+        var wordEdges: Int = 0
+        var rareEdges: Int = 0
     }
 
     /// 在 input 上求覆盖整串的最佳路径；edgesAt 给出
@@ -264,7 +276,11 @@ final class ImeEngine {
                     // 每多切一刀扣分，偏好长词整词。
                     score: base.score + edge.score - 15,
                     quality: min(base.quality, edge.quality),
-                    edges: base.edges + 1)
+                    edges: base.edges + 1,
+                    wordEdges: base.wordEdges
+                        + (edge.isWord ? 1 : 0),
+                    rareEdges: base.rareEdges
+                        + (edge.isRare ? 1 : 0))
                 if let existing = dp[edge.to] {
                     if candidate.score > existing.score
                         || (candidate.score == existing.score
@@ -360,7 +376,10 @@ final class ImeEngine {
                 text: text, consumed: consumed, code: code,
                 kind: kind,
                 score: score + learnBonus(code: code, text: text)
-                    + (Self.commonWords.contains(text) ? 45 : 0)))
+                    + (Self.commonWords.contains(text)
+                        ? (kind == .prediction ? 25
+                           : kind == .initials ? 0 : 45)
+                        : 0)))
         }
 
         // 1) 整句最佳路径（DP 切分）。
@@ -376,8 +395,13 @@ final class ImeEngine {
         if let path {
             // 多段整句置首；单段/短串不给加成，避免
             // 64→哦个 这类拼凑抢单字候选。
+            // 拼凑句（你哈/你嘎：无词边且含生僻字）
+            // 不给整句加成，让联想（你好）靠前。
+            let solid = path.wordEdges > 0
+                || path.rareEdges == 0
             let bonus: Double = path.edges > 1 && n >= 4
-                ? (path.quality == 2 ? 1000
+                ? (path.quality == 2
+                   ? (solid ? 1000 : 300)
                    : path.quality == 1 ? 420 : 200)
                 : 0
             add(path.text, consumed: n, code: path.code,
@@ -389,7 +413,7 @@ final class ImeEngine {
                 for (i, tail) in tails.enumerated() {
                     add(path.text + tail, consumed: n,
                         code: path.code, kind: .prediction,
-                        score: 380 - Double(i) * 10)
+                        score: 460 - Double(i) * 10)
                 }
             }
         }
@@ -400,10 +424,14 @@ final class ImeEngine {
             let sub = String(chars[0..<j])
             if let entries = wordDict[sub] {
                 for e in entries.prefix(4) {
+                    // 整串打完的词最高；分段词次之。
+                    // 短输入时联想（我们）不得抢首选（我）。
                     add(e.text, consumed: j, code: sub,
                         kind: .word,
-                        score: 300 + Double(j) * 12
-                            + Double(e.freq))
+                        score: j == n
+                            ? 720 + Double(e.freq)
+                            : 520 + Double(j) * 8
+                                + Double(e.freq) * 0.5)
                 }
             }
             if let syllableChars = syllables[sub] {
@@ -412,23 +440,34 @@ final class ImeEngine {
                     .prefix(limit).enumerated() {
                     add(String(ch), consumed: j, code: sub,
                         kind: .char,
-                        score: 210 + Double(j) * 10
-                            - Double(rank) * 6
-                            - Double(charRank(ch)) * 0.05)
+                        score: j == n
+                            ? 660 - Double(rank) * 10
+                                - Double(charRank(ch)) * 0.01
+                            : 470 + Double(j) * 8
+                                - Double(rank) * 6
+                                - Double(charRank(ch)) * 0.05)
                 }
             }
         }
 
         // 3) 词组前缀联想（还没打完：rongy→荣耀）。
-        if n >= 3 {
+        // 只差 1–2 字母或尾音节未打完时靠前；
+        // 已打完短词时沉底，不抢首选（wo→我，
+        // 不是我们；xie→谢，不是谢谢）。
+        if n >= 2 {
+            let exactDone = path?.quality == 2
             for code in prefixRange(sortedWordCodes,
                                     prefix: input)
             where code != input {
+                let extra = code.count - n
+                let base: Double = extra <= 2
+                    ? 640 - Double(extra) * 20
+                    : exactDone ? 450 - Double(extra) * 8
+                    : 610 - Double(extra) * 10
                 for e in (wordDict[code] ?? []).prefix(2) {
                     add(e.text, consumed: n, code: code,
                         kind: .prediction,
-                        score: 400 - Double(code.count - n) * 10
-                            + Double(e.freq) * 0.3)
+                        score: base + Double(e.freq) * 0.3)
                 }
             }
         }
@@ -438,7 +477,7 @@ final class ImeEngine {
             for item in (initialsIndex[input] ?? []).prefix(6) {
                 add(item.text, consumed: n, code: item.code,
                     kind: .initials,
-                    score: 340 + Double(item.freq) * 0.3)
+                    score: 615 + Double(item.freq) * 0.3)
             }
             if initialsIndex[input] == nil {
                 for key in prefixRange(sortedInitials,
@@ -448,8 +487,8 @@ final class ImeEngine {
                         .prefix(2) {
                         add(item.text, consumed: n,
                             code: item.code, kind: .initials,
-                            score: 320
-                                - Double(key.count - n) * 12
+                            score: 600
+                                - Double(key.count - n) * 15
                                 + Double(item.freq) * 0.3)
                     }
                 }
@@ -466,17 +505,35 @@ final class ImeEngine {
                     charRank(firstChar(of: $0))
                         < charRank(firstChar(of: $1))
                 }
+            var order = 0
             for syllable in matches.prefix(8) {
-                for ch in (syllables[syllable] ?? "")
-                    .prefix(2) where seen.insert(ch).inserted {
+                for (idx, ch) in (syllables[syllable] ?? "")
+                    .prefix(2).enumerated()
+                where seen.insert(ch).inserted {
+                    // 每音节首字高分（zh→这/中/之，
+                    // hon→红在宏前），次字沉底。
                     add(String(ch), consumed: n, code: syllable,
                         kind: .char,
-                        score: 380 - Double(charRank(ch)) * 0.1)
+                        score: idx == 0
+                            ? 650 - Double(order) * 8
+                            : 590 - Double(order) * 5)
                 }
+                order += 1
             }
         }
 
-        // 6) 兜底：组字串本身，永远能上屏。
+        // 6) 短输入快捷：单字母常用字（w→我）、
+        // ok→OK，靠前但不压过整词。
+        if n == 1, let ch = Self.initialChars[chars[0]] {
+            add(String(ch), consumed: 1, code: input,
+                kind: .char, score: 680)
+        }
+        if input == "ok" {
+            add("OK", consumed: 2, code: "ok",
+                kind: .english, score: 695)
+        }
+
+        // 7) 兜底：组字串本身，永远能上屏。
         add(input, consumed: n, code: input,
             kind: .raw, score: -100)
 
@@ -509,7 +566,7 @@ final class ImeEngine {
                         score: 40 + Double(len) * 10
                             + Double(e.freq) * 0.6
                             + learnBonus(code: sub, text: e.text),
-                        quality: 2))
+                        quality: 2, isWord: true))
                 }
             }
             if let syllableChars = syllables[sub] {
@@ -522,7 +579,8 @@ final class ImeEngine {
                             - Double(charRank(ch)) * 0.15
                             + learnBonus(code: sub,
                                          text: String(ch)),
-                        quality: 2))
+                        quality: 2,
+                        isRare: charRank(ch) >= 450))
                 }
             }
             // 简拼边：nh 这类首字母段也能进整句路径
@@ -537,7 +595,7 @@ final class ImeEngine {
                             + Double(item.freq) * 0.4
                             + learnBonus(code: item.code,
                                          text: item.text),
-                        quality: 0))
+                        quality: 0, isWord: true))
                 }
             }
         }
@@ -632,7 +690,10 @@ final class ImeEngine {
                 text: text, consumed: consumed, code: code,
                 kind: kind,
                 score: score + learnBonus(code: code, text: text)
-                    + (Self.commonWords.contains(text) ? 45 : 0)))
+                    + (Self.commonWords.contains(text)
+                        ? (kind == .prediction ? 25
+                           : kind == .initials ? 0 : 45)
+                        : 0)))
         }
 
         // 1) 整句最佳路径：6442662→你好吗。
@@ -643,8 +704,11 @@ final class ImeEngine {
             t9Edges(chars: chars, from: i)
         }
         if let path {
+            let solid = path.wordEdges > 0
+                || path.rareEdges == 0
             let bonus: Double = path.edges > 1 && n >= 4
-                ? (path.quality == 2 ? 1000 : 420) : 0
+                ? (path.quality == 2
+                   ? (solid ? 1000 : 300) : 420) : 0
             add(path.text, consumed: n, code: path.code,
                 kind: path.edges > 1 ? .sentence : .word,
                 score: bonus + path.score)
@@ -653,7 +717,7 @@ final class ImeEngine {
                 for (i, tail) in tails.enumerated() {
                     add(path.text + tail, consumed: n,
                         code: path.code, kind: .prediction,
-                        score: 380 - Double(i) * 10)
+                        score: 460 - Double(i) * 10)
                 }
             }
         }
@@ -664,8 +728,10 @@ final class ImeEngine {
             for item in (t9WordIndex[sub] ?? []).prefix(5) {
                 add(item.text, consumed: j, code: item.code,
                     kind: .word,
-                    score: 300 + Double(j) * 12
-                        + Double(item.freq))
+                    score: j == n
+                        ? 720 + Double(item.freq)
+                        : 520 + Double(j) * 8
+                            + Double(item.freq) * 0.5)
             }
             for syllable in (t9SyllableIndex[sub] ?? [])
                 .prefix(4) {
@@ -673,30 +739,42 @@ final class ImeEngine {
                     .prefix(j == n ? 6 : 2).enumerated() {
                     add(String(ch), consumed: j, code: syllable,
                         kind: .char,
-                        score: 210 + Double(j) * 10
-                            - Double(rank) * 6
-                            - Double(charRank(ch)) * 0.05)
+                        score: j == n
+                            ? 660 - Double(rank) * 10
+                                - Double(charRank(ch)) * 0.01
+                            : 470 + Double(j) * 8
+                                - Double(rank) * 6
+                                - Double(charRank(ch)) * 0.05)
                 }
             }
         }
 
-        // 3) 词组前缀联想（数字还没打完）。
-        if n >= 3 {
+        // 3) 词组前缀联想（数字还没打完：6442→你好）。
+        // 差 1–2 位靠前；差得多沉底不抢已打完的词。
+        if n >= 2 {
             for digitsCode in prefixRange(sortedT9Codes,
                                           prefix: digits)
             where digitsCode != digits {
+                let extra = digitsCode.count - n
+                let base: Double = extra <= 2
+                    ? 640 - Double(extra) * 20
+                    : 450 - Double(extra) * 8
                 for item in (t9WordIndex[digitsCode] ?? [])
                     .prefix(2) {
                     add(item.text, consumed: n, code: item.code,
                         kind: .prediction,
-                        score: 400
-                            - Double(digitsCode.count - n) * 10
-                            + Double(item.freq) * 0.3)
+                        score: base + Double(item.freq) * 0.3)
                 }
             }
         }
 
-        // 4) 兜底数字串本身。
+        // 4) 九宫格英文快捷：65→OK 靠前。
+        if digits == "65" {
+            add("OK", consumed: 2, code: "ok",
+                kind: .english, score: 695)
+        }
+
+        // 5) 兜底数字串本身。
         add(digits, consumed: n, code: digits,
             kind: .raw, score: -100)
 
@@ -732,7 +810,7 @@ final class ImeEngine {
                         + Double(item.freq) * 0.6
                         + learnBonus(code: item.code,
                                      text: item.text),
-                    quality: 2))
+                    quality: 2, isWord: true))
             }
             for syllable in (t9SyllableIndex[sub] ?? [])
                 .prefix(3) {
@@ -744,7 +822,8 @@ final class ImeEngine {
                             - Double(charRank(ch)) * 0.15
                             + learnBonus(code: syllable,
                                          text: String(ch)),
-                        quality: 2))
+                        quality: 2,
+                        isRare: charRank(ch) >= 450))
                 }
             }
         }
@@ -798,6 +877,12 @@ final class ImeEngine {
         guard key.count >= 2 else { return [] }
         var out: [ImeCandidate] = []
         var seen = Set<String>()
+        if key == "ok" {
+            seen.insert("OK")
+            out.append(ImeCandidate(
+                text: "OK", consumed: word.count, code: "ok",
+                kind: .english, score: 300))
+        }
         // 前缀联想（常用词表顺序即词频）。
         for w in PinyinLexicon.englishWords
         where w.hasPrefix(key) && w != key
@@ -901,6 +986,13 @@ final class ImeEngine {
         guard input.count >= 3, input.count <= 24 else {
             return []
         }
+        // 已是正确词/音节时不给纠错噪声
+        // （nihao 不该出现里好/你后，xie 不该
+        // 出现四饿）。
+        if wordDict[input] != nil
+            || syllables[input] != nil {
+            return []
+        }
         var variants: [String: Int] = [:] // 变体→代价
         func offer(_ v: String, _ cost: Int) {
             guard v != input, v.count >= 2 else { return }
@@ -968,6 +1060,14 @@ final class ImeEngine {
                                 .filter { $0.quality == 2 }
                         }),
                       path.edges > 1,
+                      // 整句纠错只留含常用词的，
+                      // 拼凑句（四饿/里好）不展示。
+                      Self.commonWords.contains(path.text)
+                        || Self.commonWords.contains(
+                            where: {
+                                $0.count >= 2
+                                    && path.text.contains($0)
+                            }),
                       seenText.insert(path.text).inserted {
                 found.append((path.text, variant, cost, 50))
             }
@@ -993,20 +1093,24 @@ final class ImeEngine {
     func nextWordAssociations(context: String) -> [String] {
         let tail = String(context.suffix(8))
         guard !tail.isEmpty else { return [] }
+        func unique(_ list: [String]) -> [String] {
+            var seen = Set<String>()
+            return list.filter { seen.insert($0).inserted }
+        }
         for len in stride(from: min(4, tail.count),
                           through: 1, by: -1) {
             let key = String(tail.suffix(len))
             if let next = Self.bigrams[key] {
-                return next
+                return unique(next)
             }
             if len == 1, let tails = Self.associations[key] {
-                return tails
+                return unique(tails)
             }
         }
         // 整词尾部联想（你好→吗）。
         for (word, tails) in Self.associations
         where tail.hasSuffix(word) {
-            return tails
+            return unique(tails)
         }
         return []
     }
@@ -1111,15 +1215,19 @@ final class ImeEngine {
 
     private func finalize(_ pool: [ImeCandidate])
         -> [ImeCandidate] {
+        // 按文字去重：整句/分段/联想/纠正走不同
+        // 路径得到同一个词，只留最高分一条
+        // （同分留消耗更长的），候选里绝不重复。
         var best: [String: ImeCandidate] = [:]
         for cand in pool {
-            let key = "\(cand.text)|\(cand.consumed)"
-            if let existing = best[key] {
-                if cand.score > existing.score {
-                    best[key] = cand
+            if let existing = best[cand.text] {
+                if cand.score > existing.score
+                    || (cand.score == existing.score
+                        && cand.consumed > existing.consumed) {
+                    best[cand.text] = cand
                 }
             } else {
-                best[key] = cand
+                best[cand.text] = cand
             }
         }
         let sorted = best.values.sorted {
@@ -1384,9 +1492,23 @@ extension ImeEngine {
         zhendong=震动 tishi=提示 tanchuang=弹窗 \
         dingbu=顶部 dibu=底部 zuobian=左边 \
         youbian=右边 zhongjian=中间 zuoshang=左上 \
-        youshang=右上 zuoxia=左下 youxia=右下 duoshaoqian=多少钱 zenmemai=怎么卖 youmeiyou=有没有 shibushi=是不是 haobuhao=好不好 xingbuxing=行不行 kebukeyi=可不可以 nengbuneng=能不能 yaobuyao=要不要 qubuqu=去不去 laibulai=来不来 maibumai=买不买 guibugui=贵不贵 yuanbuyuan=远不远 dabuda=大不大 xiaobuxiao=小不小 duobuduo=多不多 woxiang=我想 woyao=我要 qingwen=请问 zhekuan=这款 bangwo=帮我 chayixia=查一下 suanyixia=算一下 fawo=发我 jiamei=加我 daoshou=到手 youhuili=优惠力 peizhi=配置 paizhao=拍照 xiaoguo=效果 qingxi=清晰 huyanping=护眼屏 gouyong=够用 huasuanjia=划算价 zhongguoren=中国人 xuexi=学习 shenghuo=生活 jiating=家庭 xingfu=幸福 jiankang=健康 pinganshunli=平安顺利
+        youshang=右上 zuoxia=左下 youxia=右下 duoshaoqian=多少钱 zenmemai=怎么卖 youmeiyou=有没有 shibushi=是不是 haobuhao=好不好 xingbuxing=行不行 kebukeyi=可不可以 nengbuneng=能不能 yaobuyao=要不要 qubuqu=去不去 laibulai=来不来 maibumai=买不买 guibugui=贵不贵 yuanbuyuan=远不远 dabuda=大不大 xiaobuxiao=小不小 duobuduo=多不多 woxiang=我想 woyao=我要 qingwen=请问 zhekuan=这款 bangwo=帮我 chayixia=查一下 suanyixia=算一下 fawo=发我 jiamei=加我 daoshou=到手 youhuili=优惠力 peizhi=配置 paizhao=拍照 xiaoguo=效果 qingxi=清晰 huyanping=护眼屏 gouyong=够用 huasuanjia=划算价 zhongguoren=中国人 xuexi=学习 shenghuo=生活 jiating=家庭 xingfu=幸福 jiankang=健康 pinganshunli=平安顺利 laile=来了 shoudaole=收到了 \
+        kandao=看到 tingdao=听到 zuohao=做好 maihao=买好 \
+        dinghao=订好 yuehao=约好 shuohao=说好 xuanhao=选好 \
+        zhuanghao=装好 tiehao=贴好 dianliang=电量 \
+        yanse=颜色 heise=黑色 baise=白色 luse=绿色 \
+        lanse=蓝色 hongse=红色 zise=紫色 huise=灰色 \
+        jinse=金色 yinse=银色 fense=粉色 banben=版本 \
+        biaopei=标配 gaopei=高配 dingpei=顶配 \
+        qijianban=旗舰版 xingjiabi=性价比 yuanjia=原价 \
+        xianjia=现价 guobuhou=国补后 mianxifenqi=免息分期 \
+        quankuan=全款 weikuan=尾款 saomazhifu=扫码支付 \
+        shuakazhifu=刷卡支付 tihuo=提货 quhuo=取货 \
+        fahuole=发货了 shishikan=试试看 bijiaoyixia=比较一下 \
+        neicunban=内存版 cunchuban=存储版 chongman=充满
         """
         var out: [(String, String)] = []
+        var seen = Set<String>()
         for token in raw.split(whereSeparator: {
             $0 == " " || $0 == "\n"
         }) {
@@ -1394,7 +1516,11 @@ extension ImeEngine {
                                     maxSplits: 1)
             guard parts.count == 2 else { continue }
             for text in parts[1].split(separator: "/") {
-                out.append((String(parts[0]), String(text)))
+                let pair = (String(parts[0]), String(text))
+                if seen.insert(pair.0 + "|" + pair.1)
+                    .inserted {
+                    out.append(pair)
+                }
             }
         }
         return out

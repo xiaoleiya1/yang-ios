@@ -81,6 +81,32 @@ enum VoiceCorrector {
         ("耳鸡", "耳机"), ("平版", "平板"),
         ("电恼", "电脑"), ("屏目", "屏幕"),
         ("电池池", "电池"), ("内纯", "内存"),
+        ("荣要", "荣耀"), ("容要", "荣耀"),
+        ("库寸", "库存"), ("线或", "现货"),
+        ("过不", "国补"), ("国布", "国补"),
+        ("云山付", "云闪付"), ("云善付", "云闪付"),
+        ("面息", "免息"), ("芬奇", "分期"),
+        ("有惠", "优惠"), ("价各", "价格"),
+        ("到手加", "到手价"), ("到首价", "到手价"),
+        ("充电机", "充电器"), ("微新", "微信"),
+        ("多少前", "多少钱"), ("手机好", "手机号"),
+        ("电话号吗", "电话号码"), ("第址", "地址"),
+        ("稍登", "稍等"), ("马商", "马上"),
+        ("卸卸", "谢谢"), ("作天", "昨天"),
+        ("现再", "现在"), ("店涨", "店长"),
+        ("客护", "客户"), ("门电", "门店"),
+        ("手标", "手表"), ("序航", "续航"),
+        ("参书", "参数"), ("包修", "保修"),
+        ("受后", "售后"), ("发飘", "发票"),
+        ("合通", "合同"), ("身份正", "身份证"),
+        ("银航卡", "银行卡"), ("支负宝", "支付宝"),
+        ("洪包", "红包"), ("转帐", "转账"),
+        ("退宽", "退款"), ("预月", "预约"),
+        ("到或", "到货"), ("缺或", "缺货"),
+        ("活东", "活动"), ("赠平", "赠品"),
+        ("礼平", "礼品"), ("颜射", "颜色"),
+        ("黑射", "黑色"), ("白射", "白色"),
+        ("性价比比", "性价比"), ("原装装", "原装"),
     ]
 
     /// 可点选替换的同音备选（修正处点选换字）。
@@ -129,13 +155,50 @@ enum VoiceCorrector {
             in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return s }
 
-        // 去口头禅（句首/句中独立出现）。
-        for filler in ["嗯嗯", "嗯", "呃", "额", "啊啊"] {
+        // 去口头禅：只删独立出现的，不动词内字
+        // （旧版删「额」会把金额变成金）。
+        for filler in ["嗯嗯嗯", "嗯嗯", "呃呃", "啊啊啊"] {
             s = s.replacingOccurrences(of: filler, with: "")
         }
-        for filler in ["就是说", "然后然后"] {
+        for filler in ["嗯", "呃", "额"] {
+            s = s.replacingOccurrences(
+                of: "，" + filler + "，", with: "，")
+            s = s.replacingOccurrences(
+                of: "。" + filler + "，", with: "。")
+            if s.hasPrefix(filler + "，")
+                || s.hasPrefix(filler + "、") {
+                s = String(s.dropFirst(2))
+            } else if s.hasPrefix(filler),
+                      s.count > 1,
+                      !"，。？！".contains(s[s.index(
+                          after: s.startIndex)]) {
+                // 句首单字口头禅（嗯我想…），但
+                // 额度/额外这类词不删。
+                let second = s[s.index(after: s.startIndex)]
+                if !"度外定名".contains(second) {
+                    s = String(s.dropFirst())
+                }
+            }
+        }
+        for filler in ["就是说", "然后然后", "那个那个"] {
             s = s.replacingOccurrences(of: filler, with: "")
         }
+        // 口述标点词转标点。
+        for (word, mark) in [("感叹号", "！"), ("逗号", "，"),
+                             ("句号", "。"), ("问号", "？"),
+                             ("冒号", "："), ("顿号", "、")] {
+            s = s.replacingOccurrences(of: word, with: mark)
+        }
+        // 半角标点转全角、重复标点合并。
+        for (half, full) in [(",", "，"), ("?", "？"),
+                             ("!", "！"), (";", "；")] {
+            s = s.replacingOccurrences(of: half, with: full)
+        }
+        while s.contains("。。") {
+            s = s.replacingOccurrences(of: "。。", with: "。")
+        }
+        s = s.replacingOccurrences(of: "，。", with: "。")
+        s = s.replacingOccurrences(of: "，，", with: "，")
         // 句首口头禅「那个」去掉，句中保留指代。
         while s.hasPrefix("那个") {
             s = String(s.dropFirst(2))
@@ -190,12 +253,34 @@ enum VoiceCorrector {
             s = s.replacingOccurrences(
                 of: word + word, with: word)
         }
+        // 整段连说两遍去重（我们我们→我们、
+        // 手机壳手机壳→手机壳），叠词表内保留。
+        for len in stride(from: 4, through: 2, by: -1) {
+            var chars = Array(s)
+            var i = 0
+            while i + len * 2 <= chars.count {
+                let a = String(chars[i..<(i + len)])
+                let b = String(chars[(i + len)..<(i + len * 2)])
+                if a == b,
+                   !a.contains(where: {
+                       "，。？！".contains($0)
+                           || $0.isNumber || ($0.isASCII && $0.isLetter)
+                   }) {
+                    chars.removeSubrange(
+                        (i + len)..<(i + len * 2))
+                } else {
+                    i += 1
+                }
+            }
+            s = String(chars)
+        }
         // 单字连打去重（保留叠词表内）。
         var chars = Array(s)
         var i = 1
         while i < chars.count {
             if chars[i] == chars[i - 1],
-               !"，。？！…".contains(chars[i]) {
+               !"，。？！…".contains(chars[i]),
+               !chars[i].isNumber, !(chars[i].isASCII && chars[i].isLetter) {
                 let pair = String([chars[i - 1], chars[i]])
                 if !keepDoubles.contains(pair) {
                     chars.remove(at: i)
@@ -295,6 +380,11 @@ enum VoiceCorrector {
                     if moneyNext {
                         out += "元"
                         i = j + 1
+                        // 三千五百块钱→3500元（不留钱）。
+                        if next == "块", i < chars.count,
+                           chars[i] == "钱" {
+                            i += 1
+                        }
                     } else {
                         i = j
                     }
@@ -308,6 +398,27 @@ enum VoiceCorrector {
             }
         }
         s = out
-        return s
+        // 数字金额：3500块/3500块钱→3500元。
+        var result = ""
+        let rc = Array(s)
+        var k = 0
+        while k < rc.count {
+            if rc[k].isNumber {
+                var j = k
+                while j < rc.count, rc[j].isNumber { j += 1 }
+                if j < rc.count, rc[j] == "块" {
+                    result += String(rc[k..<j]) + "元"
+                    k = j + 1
+                    if k < rc.count, rc[k] == "钱" { k += 1 }
+                    continue
+                }
+                result += String(rc[k..<j])
+                k = j
+            } else {
+                result.append(rc[k])
+                k += 1
+            }
+        }
+        return result
     }
 }

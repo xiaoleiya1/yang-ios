@@ -317,6 +317,12 @@ final class VoiceInput: NSObject, ObservableObject {
         }
     }
 
+    /// 外部提示（没听清等）：说人话，不静默失败，
+    /// 已识别草稿 transcript 保留不清。
+    func showNotice(_ message: String) {
+        if !isListening { state = .denied(message) }
+    }
+
     /// 清空已识别文字重说（识别继续）。
     func clearTranscript() { transcript = "" }
 
