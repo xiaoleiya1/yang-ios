@@ -68,6 +68,10 @@ final class KeyboardViewController: UIInputViewController {
                 guard self?.hasFullAccess == true
                 else { return nil }
                 return VoicePending.consume()
+            },
+            contextBefore: { [weak self] in
+                self?.textDocumentProxy
+                    .documentContextBeforeInput ?? ""
             })
 
         let host = UIHostingController(

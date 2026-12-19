@@ -11,6 +11,7 @@ struct KeyboardGuideView: View {
     @State private var testText = ""
     @State private var voiceStatus = ""
     @State private var requestingVoice = false
+    @State private var diagCopied = false
     @ObservedObject private var voiceModels = VoiceModelStore.shared
 
     var body: some View {
@@ -23,6 +24,7 @@ struct KeyboardGuideView: View {
                     voiceCard
                     voiceModelCard
                     testCard
+                    diagnosticsCard
                     featuresCard
                 }
                 .yangPageColumn()
@@ -299,12 +301,56 @@ struct KeyboardGuideView: View {
         }
     }
 
+    private var diagnosticsText: String {
+        let defaults = UserDefaults(
+            suiteName: "group.com.yang.workbench")
+            ?? .standard
+        let items: [(String, String)] = [
+            ("correctionShown", "纠错候选出现"),
+            ("correctionPicked", "纠错候选选用"),
+            ("voicePartial", "语音实时识别"),
+            ("voiceCorrected", "语音自动修正"),
+            ("panelPage", "工具面板翻页"),
+            ("associationTap", "联想词选用"),
+        ]
+        return items.map {
+            "\($0.1)：\(defaults.integer(forKey: "yang-kb-diag-" + $0.0))"
+        }.joined(separator: "\n")
+    }
+
+    private var diagnosticsCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            YangSectionTitle("键盘诊断")
+            VStack(alignment: .leading, spacing: 10) {
+                Text(diagnosticsText)
+                    .font(.footnote)
+                    .foregroundStyle(YangTheme.secondary)
+                Button {
+                    UIPasteboard.general.string =
+                        "YANG键盘诊断\n" + diagnosticsText
+                    diagCopied = true
+                } label: {
+                    Text(diagCopied ? "已复制" : "复制诊断")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(YangTheme.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(YangTheme.accent,
+                                    in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            .yangGroupedCard()
+        }
+    }
+
     private var featuresCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             YangSectionTitle("键盘里有什么")
             VStack(alignment: .leading, spacing: 10) {
                 featureRow("grid", "默认九宫格，可切 26 键拼音/英文，数字符号齐全")
-                featureRow("chevron.up.circle", "左上展开功能面板，工具栏可定制增减")
+                featureRow("chevron.up.circle", "左上展开两页功能面板，左右滑翻页")
+                featureRow("wand.and.stars", "本地纠错与联想：近音/邻键纠正、常用词优先")
                 featureRow("face.smiling", "表情面板")
                 featureRow("doc.on.clipboard",
                            "剪贴板历史（需完全访问）")
@@ -313,7 +359,7 @@ struct KeyboardGuideView: View {
                 featureRow("pencil.and.scribble",
                            "手写找字：写一写按笔画数找，或敲拼音查")
                 featureRow("mic.fill",
-                           "语音输入：长按空格录音松手上屏；离线模型按需下载，引擎未接入前用系统语音")
+                           "语音：实时显示、自动修正、一键改字上屏")
                 featureRow("slider.horizontal.3",
                            "键盘高度、单手靠左/靠右、悬浮样式")
             }

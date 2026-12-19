@@ -39,6 +39,8 @@ struct ImeCandidate: Identifiable, Equatable {
         case initials   // 简拼
         case raw        // 组字串本身兜底
         case english
+        case correction // 本地纠错（近音/邻键/拼写）
+        case association // 上下文联想
     }
     var text: String
     /// 选这个候选消耗多少个组字字符（拼音字母或
@@ -357,7 +359,8 @@ final class ImeEngine {
             pool.append(ImeCandidate(
                 text: text, consumed: consumed, code: code,
                 kind: kind,
-                score: score + learnBonus(code: code, text: text)))
+                score: score + learnBonus(code: code, text: text)
+                    + (Self.commonWords.contains(text) ? 45 : 0)))
         }
 
         // 1) 整句最佳路径（DP 切分）。
@@ -477,8 +480,17 @@ final class ImeEngine {
         add(input, consumed: n, code: input,
             kind: .raw, score: -100)
 
+        let base = finalize(pool)
+        let corrections = correctionCandidates(
+            for: input, existing: Set(base.map(\.text)))
+        var merged = base
+        if !corrections.isEmpty {
+            // 纠正候选紧随首选，不喧宾夺主。
+            merged.insert(contentsOf: corrections,
+                          at: min(1, merged.count))
+        }
         return ImeResult(
-            candidates: finalize(pool),
+            candidates: Array(merged.prefix(40)),
             segmented: segmentedDisplay(input: input,
                                         path: path))
     }
@@ -619,7 +631,8 @@ final class ImeEngine {
             pool.append(ImeCandidate(
                 text: text, consumed: consumed, code: code,
                 kind: kind,
-                score: score + learnBonus(code: code, text: text)))
+                score: score + learnBonus(code: code, text: text)
+                    + (Self.commonWords.contains(text) ? 45 : 0)))
         }
 
         // 1) 整句最佳路径：6442662→你好吗。
@@ -781,11 +794,318 @@ final class ImeEngine {
     // MARK: 英文候选
 
     func englishCandidates(for word: String) -> [ImeCandidate] {
-        PinyinLexicon.englishCandidates(for: word).map {
-            ImeCandidate(text: $0, consumed: word.count,
-                         code: $0, kind: .english, score: 100)
+        let key = word.lowercased()
+        guard key.count >= 2 else { return [] }
+        var out: [ImeCandidate] = []
+        var seen = Set<String>()
+        // 前缀联想（常用词表顺序即词频）。
+        for w in PinyinLexicon.englishWords
+        where w.hasPrefix(key) && w != key
+            && seen.insert(w).inserted {
+            out.append(ImeCandidate(
+                text: w, consumed: word.count, code: w,
+                kind: .english, score: 200 - Double(out.count)))
+            if out.count >= 6 { break }
+        }
+        // 拼写纠错：编辑距离 1（短词）/ 2（长词），
+        // 含邻键替换与字母换位，常用词优先。
+        if PinyinLexicon.englishWordSet.contains(key) == false {
+            let limit = key.count >= 6 ? 2 : 1
+            var fixes: [(String, Int, Int)] = []
+            for (rank, w) in PinyinLexicon.englishWords
+                .enumerated()
+            where abs(w.count - key.count) <= limit
+                && !seen.contains(w) {
+                let d = Self.editDistance(key, w, cap: limit)
+                if d <= limit { fixes.append((w, d, rank)) }
+            }
+            fixes.sort {
+                if $0.1 != $1.1 { return $0.1 < $1.1 }
+                return $0.2 < $1.2
+            }
+            for fix in fixes.prefix(4) {
+                seen.insert(fix.0)
+                out.append(ImeCandidate(
+                    text: fix.0, consumed: word.count,
+                    code: fix.0, kind: .correction,
+                    score: 190 - Double(fix.1) * 10))
+            }
+        }
+        if out.isEmpty {
+            out.append(ImeCandidate(
+                text: key, consumed: word.count, code: key,
+                kind: .raw, score: -100))
+        }
+        return out
+    }
+
+    static func editDistance(_ a: String, _ b: String,
+                             cap: Int) -> Int {
+        let x = Array(a), y = Array(b)
+        if abs(x.count - y.count) > cap { return cap + 1 }
+        var prevPrev: [Int] = []
+        var prev = Array(0...y.count)
+        var cur = [Int](repeating: 0, count: y.count + 1)
+        for i in 1...max(1, x.count) where !x.isEmpty {
+            cur[0] = i
+            var rowMin = cur[0]
+            for j in 1...max(1, y.count) where !y.isEmpty {
+                let cost = x[i - 1] == y[j - 1] ? 0 : 1
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1,
+                             prev[j - 1] + cost)
+                // 相邻换位（teh→the）算 1。
+                if i > 1, j > 1, x[i - 1] == y[j - 2],
+                   x[i - 2] == y[j - 1] {
+                    cur[j] = min(cur[j], prevPrev[j - 2] + 1)
+                }
+                rowMin = min(rowMin, cur[j])
+            }
+            if rowMin > cap { return cap + 1 }
+            prevPrev = prev
+            swap(&prev, &cur)
+        }
+        return prev[y.count]
+    }
+
+    // MARK: 本地纠错（拼音近音 / 盲打邻键 / 漏多字母）
+
+    /// 近音混淆对（双向）。
+    static let confusions: [(String, String)] = [
+        ("zh", "z"), ("ch", "c"), ("sh", "s"),
+        ("n", "l"), ("r", "l"), ("f", "h"),
+        ("an", "ang"), ("en", "eng"), ("in", "ing"),
+        ("ian", "iang"), ("uan", "uang"),
+        ("ü", "u"), ("v", "u"), ("ue", "ue"),
+        ("ai", "ei"), ("ao", "ou"), ("ie", "ei"),
+        ("ui", "iu"), ("un", "uen"), ("ong", "iong"),
+        ("k", "g"), ("t", "d"), ("p", "b"), ("q", "j"),
+        ("x", "s"), ("m", "n"),
+    ]
+
+    /// QWERTY 相邻键（盲打误触）。
+    static let neighbors: [Character: String] = [
+        "q": "wa", "w": "qeas", "e": "wrsd", "r": "etdf",
+        "t": "ryfg", "y": "tugh", "u": "yijh", "i": "uojk",
+        "o": "ipkl", "p": "ol", "a": "qwsz", "s": "awedxz",
+        "d": "serfcx", "f": "drtgcv", "g": "ftyhvb",
+        "h": "gyujnb", "j": "huiknm", "k": "jiolm",
+        "l": "kop", "z": "asx", "x": "zsdc", "c": "xdfv",
+        "v": "cfgb", "b": "vghn", "n": "bhjm", "m": "njk",
+    ]
+
+    /// 生成纠正候选：变体串命中词库/整句路径才给，
+    /// 按改动代价 + 词频排序，最多 3 个。
+    private func correctionCandidates(
+        for input: String, existing: Set<String>
+    ) -> [ImeCandidate] {
+        guard input.count >= 3, input.count <= 24 else {
+            return []
+        }
+        var variants: [String: Int] = [:] // 变体→代价
+        func offer(_ v: String, _ cost: Int) {
+            guard v != input, v.count >= 2 else { return }
+            if let old = variants[v], old <= cost { return }
+            variants[v] = cost
+        }
+        // 近音混淆替换（每处一改）。
+        for (a, b) in Self.confusions where a != b {
+            for (from, to) in [(a, b), (b, a)] {
+                var search = input.startIndex
+                while let range = input.range(
+                    of: from, range: search..<input.endIndex) {
+                    var v = input
+                    v.replaceSubrange(range, with: to)
+                    offer(v, 1)
+                    search = range.upperBound
+                }
+            }
+        }
+        let chars = Array(input)
+        // 盲打邻键替换。
+        for i in chars.indices {
+            for nb in Self.neighbors[chars[i]] ?? "" {
+                var v = chars; v[i] = nb
+                offer(String(v), 2)
+            }
+        }
+        // 重复字母折叠（nihaoo→nihao）。
+        for i in 1..<chars.count where chars[i] == chars[i - 1] {
+            var v = chars; v.remove(at: i)
+            offer(String(v), 1)
+        }
+        // 删一字母（多打）/ 换位（打反）。
+        for i in chars.indices {
+            var v = chars; v.remove(at: i)
+            offer(String(v), 2)
+            if i + 1 < chars.count {
+                var w = chars; w.swapAt(i, i + 1)
+                offer(String(w), 2)
+            }
+        }
+        // 漏一字母（只补元音与常见声母尾，控量）。
+        if input.count <= 12 {
+            for i in 0...chars.count {
+                for ch in "aeiounlghr" {
+                    var v = chars; v.insert(ch, at: i)
+                    offer(String(v), 3)
+                }
+            }
+        }
+        var found: [(text: String, code: String,
+                     cost: Int, freq: Int)] = []
+        var seenText = existing
+        for (variant, cost) in variants {
+            if let entries = wordDict[variant] {
+                for e in entries.prefix(2)
+                where seenText.insert(e.text).inserted {
+                    found.append((e.text, variant, cost, e.freq))
+                }
+            } else if cost <= 2, variant.count <= 16,
+                      let path = bestPath(
+                        length: variant.count, edgesAt: { i in
+                            pinyinEdges(
+                                chars: Array(variant), from: i)
+                                .filter { $0.quality == 2 }
+                        }),
+                      path.edges > 1,
+                      seenText.insert(path.text).inserted {
+                found.append((path.text, variant, cost, 50))
+            }
+        }
+        found.sort {
+            if $0.cost != $1.cost { return $0.cost < $1.cost }
+            let b0 = Self.commonWords.contains($0.text) ? 45 : 0
+            let b1 = Self.commonWords.contains($1.text) ? 45 : 0
+            return $0.freq + b0 > $1.freq + b1
+        }
+        return found.prefix(3).map {
+            ImeCandidate(text: $0.text, consumed: input.count,
+                         code: $0.code, kind: .correction,
+                         score: 900 - Double($0.cost) * 10
+                             + learnBonus(code: $0.code,
+                                          text: $0.text))
         }
     }
+
+    // MARK: 上下文联想（bigram 常用搭配）
+
+    /// 已上屏前文 → 下一词联想（最长后缀匹配）。
+    func nextWordAssociations(context: String) -> [String] {
+        let tail = String(context.suffix(8))
+        guard !tail.isEmpty else { return [] }
+        for len in stride(from: min(4, tail.count),
+                          through: 1, by: -1) {
+            let key = String(tail.suffix(len))
+            if let next = Self.bigrams[key] {
+                return next
+            }
+            if len == 1, let tails = Self.associations[key] {
+                return tails
+            }
+        }
+        // 整词尾部联想（你好→吗）。
+        for (word, tails) in Self.associations
+        where tail.hasSuffix(word) {
+            return tails
+        }
+        return []
+    }
+
+    static let bigrams: [String: [String]] = [
+        "我想": ["买", "问一下", "了解一下", "去"],
+        "我要": ["买", "一个", "这个"],
+        "你好": ["吗", "呀", "，请问"],
+        "请问": ["多少钱", "有现货吗", "怎么卖"],
+        "多少钱": ["？", "一台", "能优惠吗"],
+        "荣耀": ["手机", "平板", "手表", "耳机"],
+        "手机": ["壳", "膜", "多少钱", "有现货吗"],
+        "国补": ["后多少钱", "需要什么资料", "怎么操作"],
+        "以旧换新": ["能抵多少", "怎么操作"],
+        "优惠": ["多少", "价", "券", "活动"],
+        "价格": ["多少", "能再优惠吗", "很划算"],
+        "库存": ["还有吗", "充足", "不多"],
+        "现货": ["吗", "充足", "今天能拿"],
+        "分期": ["免息", "多少钱一个月", "首付多少"],
+        "微信": ["号", "支付", "加一下"],
+        "电话": ["号码", "联系"],
+        "地址": ["在哪里", "发我一下"],
+        "谢谢": ["你", "您", "老板"],
+        "麻烦": ["你了", "帮我看一下"],
+        "稍等": ["一下", "我查一下"],
+        "马上": ["到", "来", "帮您查"],
+        "今天": ["能拿吗", "晚上", "下午"],
+        "明天": ["见", "早上", "到货"],
+        "可以": ["吗", "的", "优惠吗"],
+        "没问题": ["，包在我身上"],
+        "好的": ["，收到", "，谢谢"],
+        "我": ["想", "是", "们", "觉得", "需要"],
+        "你": ["好", "们", "是", "觉得"],
+        "这个": ["多少钱", "有优惠吗", "怎么样"],
+        "那个": ["多少钱", "还有吗"],
+        "怎么": ["样", "办", "卖", "操作"],
+        "什么": ["时候", "意思", "价格", "配置"],
+        "有没有": ["现货", "优惠", "库存"],
+        "是不是": ["现货", "国补价", "免息"],
+        "到手价": ["多少", "很划算"],
+        "充电器": ["多少钱", "原装的吗"],
+        "钢化膜": ["贴一下", "多少钱"],
+        "手机壳": ["有吗", "多少钱"],
+        "保修": ["多久", "期", "政策"],
+        "售后": ["怎么样", "服务"],
+        "配置": ["怎么样", "参数"],
+        "续航": ["怎么样", "很强"],
+        "拍照": ["效果怎么样", "很清晰"],
+        "屏幕": ["多大", "很护眼"],
+        "内存": ["多大", "够用"],
+        "生日": ["快乐"], "恭喜": ["发财"],
+        "注意": ["安全", "休息"],
+        "辛苦": ["了"], "路上": ["注意安全"],
+        "到家": ["跟我说一声"],
+        "工作": ["顺利"], "身体": ["健康"],
+        "一路": ["平安"], "万事": ["如意"],
+        "新年": ["快乐"], "中秋": ["快乐"],
+        "晚安": ["，早点休息"], "早上好": ["呀"],
+        "在吗": ["？", "老板"], "老板": ["在吗", "多少钱"],
+        "美女": ["你好"], "帅哥": ["你好"],
+        "先生": ["您好"], "女士": ["您好"],
+        "您好": ["，请问", "，这款有优惠"],
+        "这款": ["多少钱", "有现货吗", "很划算"],
+        "一台": ["多少钱"], "一个": ["手机壳", "充电器"],
+        "帮我": ["看一下", "查一下库存", "算一下到手价"],
+        "查一下": ["库存", "价格"],
+        "算一下": ["到手价", "优惠后多少"],
+        "发我": ["一下", "定位", "报价"],
+        "加我": ["微信"], "加您": ["微信"],
+    ]
+
+    /// 高频常用词（排序加成，生僻词自然沉底）。
+    static let commonWords: Set<String> = [
+        "你好", "谢谢", "好的", "可以", "没问题", "在吗",
+        "中国", "手机", "荣耀", "微信", "电话", "地址",
+        "时间", "今天", "明天", "昨天", "现在", "什么",
+        "怎么", "多少", "多少钱", "为什么", "哪里",
+        "我们", "你们", "他们", "自己", "朋友", "工作",
+        "吃饭", "睡觉", "回家", "知道", "喜欢", "觉得",
+        "需要", "想要", "我想", "优惠", "价格", "库存",
+        "现货", "国补", "分期", "以旧换新", "到手价",
+        "马上", "稍等", "收到", "麻烦", "辛苦", "注意",
+        "安全", "健康", "快乐", "生日", "恭喜", "晚安",
+        "早上好", "再见", "对不起", "不好意思", "没关系",
+        "不客气", "请问", "老板", "客户", "门店", "店长",
+        "充电器", "钢化膜", "手机壳", "贴膜", "耳机",
+        "平板", "电脑", "手表", "屏幕", "电池", "内存",
+        "拍照", "续航", "快充", "保修", "售后", "配置",
+        "没有", "不是", "是的", "对的", "真的", "可能",
+        "应该", "已经", "正在", "经常", "一起", "全部",
+        "特别", "非常", "比较", "选择", "决定", "打算",
+        "介绍", "推荐", "建议", "问题", "方法", "原因",
+        "结果", "事情", "东西", "地方", "时候", "方便",
+        "简单", "重要", "便宜", "划算", "免费", "活动",
+        "到货", "缺货", "订单", "预约", "付款", "退款",
+        "发票", "合同", "身份证", "云闪付", "花呗",
+        "免息", "首付", "回收", "估价", "原装", "正品",
+        "全新", "二手", "样机", "自提", "安装", "使用",
+    ]
 
     // MARK: 候选收尾（去重 + 排序 + 截断）
 
@@ -1064,7 +1384,7 @@ extension ImeEngine {
         zhendong=震动 tishi=提示 tanchuang=弹窗 \
         dingbu=顶部 dibu=底部 zuobian=左边 \
         youbian=右边 zhongjian=中间 zuoshang=左上 \
-        youshang=右上 zuoxia=左下 youxia=右下 duoshaoqian=多少钱 zenmemai=怎么卖 youmeiyou=有没有 shibushi=是不是 haobuhao=好不好 xingbuxing=行不行 kebukeyi=可不可以 nengbuneng=能不能 yaobuyao=要不要 qubuqu=去不去 laibulai=来不来 maibumai=买不买 guibugui=贵不贵 yuanbuyuan=远不远 dabuda=大不大 xiaobuxiao=小不小 duobuduo=多不多
+        youshang=右上 zuoxia=左下 youxia=右下 duoshaoqian=多少钱 zenmemai=怎么卖 youmeiyou=有没有 shibushi=是不是 haobuhao=好不好 xingbuxing=行不行 kebukeyi=可不可以 nengbuneng=能不能 yaobuyao=要不要 qubuqu=去不去 laibulai=来不来 maibumai=买不买 guibugui=贵不贵 yuanbuyuan=远不远 dabuda=大不大 xiaobuxiao=小不小 duobuduo=多不多 woxiang=我想 woyao=我要 qingwen=请问 zhekuan=这款 bangwo=帮我 chayixia=查一下 suanyixia=算一下 fawo=发我 jiamei=加我 daoshou=到手 youhuili=优惠力 peizhi=配置 paizhao=拍照 xiaoguo=效果 qingxi=清晰 huyanping=护眼屏 gouyong=够用 huasuanjia=划算价 zhongguoren=中国人 xuexi=学习 shenghuo=生活 jiating=家庭 xingfu=幸福 jiankang=健康 pinganshunli=平安顺利
         """
         var out: [(String, String)] = []
         for token in raw.split(whereSeparator: {

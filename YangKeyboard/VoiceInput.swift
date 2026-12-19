@@ -99,12 +99,12 @@ final class VoiceInput: NSObject, ObservableObject {
         captureRoute = ""
         guard fullAccess else {
             state = .denied(
-                "语音需要「允许完全访问」：系统设置 → 通用 → 键盘 → 键盘 → YANG键盘 → 打开完全访问。也可以点下面「打开 YANG 语音」在主 App 里录。")
+                "需开启「允许完全访问」，或点下面在 YANG 里录。")
             return
         }
         guard let recognizer, recognizer.isAvailable else {
             state = .denied(
-                "语音识别服务不可用（检查网络）。可点「打开 YANG 语音」在主 App 里录，或切系统键盘用听写。")
+                "语音服务不可用，检查网络或在 YANG 里录。")
             return
         }
         switch SFSpeechRecognizer.authorizationStatus() {
@@ -112,7 +112,7 @@ final class VoiceInput: NSObject, ObservableObject {
             requestMicrophone()
         case .denied, .restricted:
             state = .denied(
-                "语音识别已被拒绝：系统设置 → YANG → 打开「语音识别」，或点下面「打开 YANG 语音」完成授权后录音。")
+                "语音识别未授权，去 YANG 里授权。")
         case .notDetermined:
             SFSpeechRecognizer.requestAuthorization {
                 [weak self] status in
@@ -122,7 +122,7 @@ final class VoiceInput: NSObject, ObservableObject {
                         self.requestMicrophone()
                     } else {
                         self.state = .denied(
-                            "语音识别未授权：点下面「打开 YANG 语音」，在主 App 里完成授权再回来。")
+                            "语音识别未授权，去 YANG 里授权。")
                     }
                 }
             }
@@ -138,7 +138,7 @@ final class VoiceInput: NSObject, ObservableObject {
             beginWebCapture()
         case .denied:
             state = .denied(
-                "麦克风已被拒绝：系统设置 → YANG → 打开「麦克风」，或点下面「打开 YANG 语音」。")
+                "麦克风未授权，去 YANG 里授权。")
         case .undetermined:
             if #available(iOS 17.0, *) {
                 AVAudioApplication
@@ -149,7 +149,7 @@ final class VoiceInput: NSObject, ObservableObject {
                                 self.beginWebCapture()
                             } else {
                                 self.state = .denied(
-                                    "麦克风未授权：点下面「打开 YANG 语音」在主 App 里授权。")
+                                    "麦克风未授权，去 YANG 里授权。")
                             }
                         }
                     }
@@ -162,7 +162,7 @@ final class VoiceInput: NSObject, ObservableObject {
                             self.beginWebCapture()
                         } else {
                             self.state = .denied(
-                                "麦克风未授权：点下面「打开 YANG 语音」在主 App 里授权。")
+                                "麦克风未授权，去 YANG 里授权。")
                         }
                     }
                 }
@@ -205,7 +205,7 @@ final class VoiceInput: NSObject, ObservableObject {
                     } else if self.isListening {
                         self.teardown(cancelTask: false)
                         self.state = self.transcript.isEmpty
-                            ? .denied("识别中断，没听清，再试一次；也可以点「打开 YANG 语音」在主 App 里录。")
+                            ? .denied("没听清，再试一次。")
                             : .idle
                     }
                 }
@@ -229,7 +229,7 @@ final class VoiceInput: NSObject, ObservableObject {
                   !self.receivedPCM else { return }
             self.teardown(cancelTask: true)
             self.state = .denied(
-                "键盘内麦克风没采到声音（系统限制）。点下面「打开 YANG 语音」：在主 App 里说话，回到这里打开键盘会自动上屏。")
+                "键盘内没采到声音，点下面在 YANG 里录。")
         }
     }
 
@@ -316,6 +316,9 @@ final class VoiceInput: NSObject, ObservableObject {
             self?.finishStop()
         }
     }
+
+    /// 清空已识别文字重说（识别继续）。
+    func clearTranscript() { transcript = "" }
 
     /// 直接取消（切面板/键盘消失），不上屏。
     func cancel() {
