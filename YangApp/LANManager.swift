@@ -34,7 +34,8 @@ final class LANManager: ObservableObject {
 
     /// The Android backup phone is on this LAN right now
     /// (Bonjour-visible). Drives the live channel label:
-    /// 局域网 = ADB direct, 非局域网 = 无障碍 via relay.
+    /// same LAN = ADB direct (preferred), otherwise
+    /// 无障碍 via the relay.
     /// @Published `discovered` makes every label flip the
     /// moment the phone joins/leaves the network.
     var androidOnLAN: Bool {
@@ -45,7 +46,7 @@ final class LANManager: ObservableObject {
     }
     /// Current Android control channel, for display.
     var androidChannelText: String {
-        androidOnLAN ? "局域网 · ADB" : "非局域网 · 无障碍"
+        androidOnLAN ? "ADB直连 · 同局域网" : "无障碍 · 中继"
     }
     /// Browser waiting/failed — usually local-network
     /// permission denied. Surfaced on the remote page instead

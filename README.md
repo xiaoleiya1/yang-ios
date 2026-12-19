@@ -26,8 +26,8 @@
   按键解锁）只在远程页；锁屏密码设置只在后台「安全」。
 - `YangApp/PhotoBackupView.swift`：相册自动备份到网盘
   （增量去重、状态计数、清除已备份需服务器复核+二次确认）。
-- `YangApp/Approvals.swift`：安卓配对请求审批弹窗，
-  全局轮询，批准前先面容验证。
+- `YangApp/Approvals.swift`：全局 toast。通知配对通道已删除，
+  配对在远程页右上角 + 输四位码，面容验证后批准。
 - `YangApp/YangAPI.swift`：统一接口与认证。iOS 设备 token 存
   UserDefaults `yang-device-token`，所有请求以 Bearer 携带；
   服务器后台/网盘/远程接口只认这个令牌，无 web session。
@@ -42,8 +42,10 @@
   轮询与后台保活（无付费开发者账号，无 APNs 锁屏推送）。
 - `YangWidget/`：桌面小组件（通知记录）。
 
-扫码登录已取消，App 内无扫码入口。推送深链（`/tools/remote/#pair=…`、
-`yang://admin`、首页）映射到对应原生页与审批弹窗，不加载网页。
+扫码登录已取消，App 内无扫码入口。推送深链（`/tools/remote/#pair=…`
+旧配对链接落远程页输码、`yang://admin`、首页）映射到对应原生页，
+不加载网页。远程设备认定优先同局域网 ADB 直连，状态标注
+ADB/无障碍/中继。
 
 ## 构建 IPA
 iOS 应用必须用 Apple 证书签名才能装到 iPhone，服务器是 Linux，

@@ -1,8 +1,8 @@
 import Foundation
 import LocalAuthentication
 
-/// Face ID / Touch ID gate for the admin page and for approving
-/// pairing / login requests. The biometric data itself never leaves
+/// Face ID / Touch ID gate for the admin page and for
+/// approving a pairing code entered on the remote page. The biometric data itself never leaves
 /// the phone's secure hardware; what the server trusts is the paired
 /// device token, only exchanged after this check passes.
 enum FaceAuth {

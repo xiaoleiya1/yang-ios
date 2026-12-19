@@ -2,8 +2,9 @@ import SwiftUI
 
 /// App shell: every screen is native — home, notifications, remote
 /// control, drive, admin. No web view, no JS bridge. Deep links
-/// (notification / widget taps) map onto the native routes;
-/// the pairing approval dialog floats over any screen.
+/// (notification / widget taps) map onto the native routes.
+/// Pairing is owner-initiated from the remote page's + button
+/// (four-digit code); no pairing dialog pops from a push.
 struct ContentView: View {
     @StateObject private var store = HomeStore()
     @ObservedObject private var ongoing = OngoingStore.shared
@@ -12,6 +13,11 @@ struct ContentView: View {
     @State private var activeSheet: Sheet?
     @State private var browserURL: BrowserURL?
     @AppStorage("yang-immersive") private var immersive = false
+    /// Remote fullscreen (viewer-owned): the shell hides
+    /// the status bar for it and must not clip its
+    /// picture at the safe-area bounds.
+    @ObservedObject private var remoteFullscreen =
+        RemoteFullscreenState.shared
     /// Day/night preference, switched from the home header
     /// capsule (no settings row). Auto follows the system.
     @AppStorage(YangThemeMode.storageKey)
@@ -64,7 +70,14 @@ struct ContentView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
+            // Never clip the remote page: this frame is
+            // the safe area, and the viewer's picture
+            // deliberately expands past it (bottom edge
+            // in normal mode, the whole display in
+            // fullscreen) -- clipping here cut the
+            // picture's top/bottom off at the safe-area
+            // bounds no matter what the viewer did.
+            .clippedIf(route != .remote)
             .transition(.opacity)
             // Unified ongoing-task capsule: floats over every
             // page while something is in progress (backup /
@@ -97,7 +110,8 @@ struct ContentView: View {
         }
         .animation(YangMotion.spring, value: ongoing.top?.id)
         .animation(YangMotion.page, value: route)
-        .statusBarHidden(immersive)
+        .statusBarHidden(immersive
+                         || remoteFullscreen.isFullscreen)
         // Home-header day/night preference; auto (nil) follows
         // the system. The dynamic YangTheme tokens do the rest.
         .preferredColorScheme(themeMode.colorScheme)
@@ -113,7 +127,6 @@ struct ContentView: View {
         .inAppBrowser($browserURL)
         .onAppear {
             YangAPI.diag("app_launch")
-            approvals.start()
             if let url = PendingDeepLink.consume() {
                 open(url)
             }
@@ -122,19 +135,6 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(
             for: .yangOpenURL)) { note in
             if let url = note.object as? URL { open(url) }
-        }
-        .onReceive(NotificationCenter.default.publisher(
-            for: UIApplication.didBecomeActiveNotification)) { _ in
-            Task { await approvals.poll() }
-        }
-        .onChange(of: approvals.pairRequest?.id) { id in
-            // The approval card renders under any sheet;
-            // bring it to the front instead of letting the
-            // request expire unseen behind settings.
-            if id != nil {
-                activeSheet = nil
-                browserURL = nil
-            }
         }
     }
 
@@ -209,8 +209,10 @@ struct ContentView: View {
         }
         let fragment = url.fragment ?? ""
         if fragment.hasPrefix("pair=") {
+            // Legacy pairing push link: the approval channel is
+            // retired; land on the remote page, where the +
+            // button takes the four-digit code instead.
             route = .remote
-            approvals.focus(pairID: String(fragment.dropFirst(5)))
             return
         }
         if fragment.hasPrefix("auth=") {
@@ -239,6 +241,19 @@ struct ContentView: View {
             // Unknown workbench path: notification sheet is
             // the safest landing spot (push taps are records).
             openNotificationsSheet()
+        }
+    }
+}
+
+private extension View {
+    /// `.clipped()` only when `condition` holds (the
+    /// remote page must paint past the safe-area frame).
+    @ViewBuilder
+    func clippedIf(_ condition: Bool) -> some View {
+        if condition {
+            clipped()
+        } else {
+            self
         }
     }
 }

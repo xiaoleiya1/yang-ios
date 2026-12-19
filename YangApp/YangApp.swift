@@ -134,6 +134,11 @@ extension Notification.Name {
     static let yangOpenURL = Notification.Name("yangOpenURL")
     /// Widget tap asking home to show a card (weather/sunset/server).
     static let yangHomeCard = Notification.Name("yangHomeCard")
+    /// Android pairing just succeeded via the remote page's
+    /// code entry; pairing-status surfaces refresh at once
+    /// instead of showing the stale unpaired state.
+    static let yangAndroidPaired =
+        Notification.Name("yangAndroidPaired")
 }
 
 /// Deep link waiting for ContentView (notification/widget tap on

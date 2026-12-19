@@ -18,7 +18,7 @@ import UIKit
 /// - The admin page is stricter: every entry runs Face ID first
 ///   and verifies the token with the server; the admin password
 ///   is only the bootstrap that (re)pairs this iPhone when no
-///   valid token exists. Approving a pairing request likewise
+///   valid token exists. Approving a pairing code likewise
 ///   always runs Face ID first.
 enum YangAPI {
     static let base = URL(string: "https://113.44.75.227")!

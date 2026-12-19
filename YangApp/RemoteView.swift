@@ -20,6 +20,18 @@ enum PendingRemoteNotification {
     static var autoConnect = false
 }
 
+/// Fullscreen state lifted to the app shell: ContentView
+/// owns the root `.statusBarHidden` (its immersive
+/// setting would otherwise fight the viewer's) and the
+/// page `.clipped()` that must not cut the fullscreen
+/// picture, so it needs to know. The viewer is the only
+/// writer; it resets this on exit and on disappear.
+final class RemoteFullscreenState: ObservableObject {
+    static let shared = RemoteFullscreenState()
+    @Published var isFullscreen = false
+    private init() {}
+}
+
 struct RemoteView: View {
     var onBack: () -> Void
 
@@ -37,6 +49,7 @@ struct RemoteView: View {
     @State private var remarkTarget: RemoteSession.Device?
     @State private var remarkText = ""
     @State private var showAndroidControl = false
+    @State private var showPairCode = false
     @Namespace private var glassNamespace
 
     private enum Sheet: Identifiable {
@@ -60,16 +73,38 @@ struct RemoteView: View {
         VStack(spacing: 0) {
             if session.connected == nil && session.connectingName == nil {
                 NativePageHeader(title: "远程控制", onBack: onBack) {
-                    Text(!session.relayOnline && onlineCount == 0
-                         ? "连接中…"
-                         : onlineCount > 0
-                             ? "\(onlineCount) 台在线"
-                             : "暂无设备")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(YangTheme.secondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .glassCapsule(interactive: false)
+                    HStack(spacing: 8) {
+                        Text(!session.relayOnline && onlineCount == 0
+                             ? "连接中…"
+                             : onlineCount > 0
+                                 ? "\(onlineCount) 台在线"
+                                 : "暂无设备")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(YangTheme.secondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .glassCapsule(interactive: false)
+                        // Pairing entry (5.5): owner-initiated
+                        // code entry replaces the notification
+                        // approval channel.
+                        if unlocked == true {
+                            Button {
+                                YangAPI.haptic()
+                                showPairCode = true
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 15,
+                                                  weight: .semibold))
+                                    .foregroundStyle(YangTheme.text)
+                                    .frame(width: 38, height: 38)
+                                    .glassCapsule()
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("输码配对设备")
+                        }
+                    }
                 }
             }
             Group {
@@ -142,6 +177,12 @@ struct RemoteView: View {
             AndroidControlSheet(toast: toast)
                 .yangThemeScheme()
         }
+        .sheet(isPresented: $showPairCode) {
+            PairCodeSheet { code, remark in
+                await submitPairCode(code: code, remark: remark)
+            }
+            .yangThemeScheme()
+        }
         .alert("局域网直连",
                isPresented: Binding(
                 get: { lanTarget != nil },
@@ -172,7 +213,8 @@ struct RemoteView: View {
             guard let android = session.devices.first(
                 where: { $0.kind == "android" }) else { return }
             if let lanDevice = lanMatch(for: android) {
-                session.connectLANAndroid(lanDevice)
+                session.connectLANAndroid(
+                    lanDevice, relayDeviceId: android.id)
             } else {
                 session.connect(to: android)
             }
@@ -197,6 +239,89 @@ struct RemoteView: View {
     private func start() {
         session.startRelay()
         Task { await loadShares() }
+    }
+
+    /// Code pairing (5.5): Face ID first, then the server
+    /// approves the four-digit code the device is showing.
+    /// Returns nil on success, else the inline sheet error.
+    private func submitPairCode(code: String,
+                                remark: String) async -> String? {
+        guard await FaceAuth.authenticate(reason: "批准配对")
+        else {
+            YangAPI.diag("pair_code_face_failed")
+            return "面容验证未通过"
+        }
+        do {
+            let object = try await YangAPI.json(
+                "/api/device/pair-request/approve-code",
+                method: "POST",
+                body: ["code": code, "remark": remark],
+                authorized: true)
+            savePairRemark(remark, response: object)
+            session.refreshDevices()
+            NotificationCenter.default.post(
+                name: .yangAndroidPaired, object: nil)
+            toast.show(remark.isEmpty
+                       ? "已配对" : "已配对 · " + remark)
+            YangAPI.diag("pair_code_approved")
+            return nil
+        } catch {
+            let message = YangAPI.friendly(error)
+            YangAPI.diag("pair_code_failed", message)
+            return message
+        }
+    }
+
+    /// Remark from code pairing, stored under every identity
+    /// the response offers (device_id first, name/model as
+    /// fallbacks) so the device card finds it even if the
+    /// relay id differs from the pairing response. The
+    /// remark also went to the server in the request body.
+    private func savePairRemark(_ remark: String,
+                                response: [String: Any]) {
+        guard !remark.isEmpty else { return }
+        let nested = response["device"] as? [String: Any] ?? [:]
+        func value(_ keys: [String]) -> String? {
+            for key in keys {
+                for source in [response, nested] {
+                    if let text = (source[key] as? String)?
+                        .trimmingCharacters(in: .whitespaces),
+                       !text.isEmpty {
+                        return text
+                    }
+                }
+            }
+            return nil
+        }
+        let keys = [value(["device_id", "deviceId", "id"]),
+                    value(["name"]),
+                    value(["model"])].compactMap { $0 }
+        guard !keys.isEmpty else { return }
+        for key in keys { remarks[key] = remark }
+        UserDefaults.standard.set(
+            remarks, forKey: "yang-device-remarks")
+    }
+
+    /// Card remark: device_id key first, name/model fallback
+    /// keys (from code pairing) after it.
+    private func remark(for device: RemoteSession.Device)
+        -> String? {
+        remark(keys: [device.id, device.name])
+    }
+
+    private func remark(for device: LANManager.Device)
+        -> String? {
+        remark(keys: [device.deviceId, device.name])
+    }
+
+    private func remark(keys: [String?]) -> String? {
+        for key in keys {
+            if let key, let text = remarks[key],
+               !text.isEmpty {
+                return text
+            }
+        }
+        return nil
     }
 
     // MARK: - Device list
@@ -232,7 +357,9 @@ struct RemoteView: View {
     private var deviceList: some View {
         List {
             if onlineCount == 0 {
-                Text(session.relayOnline ? "暂无设备在线" : "正在连接…")
+                Text(session.relayOnline
+                     ? "暂无设备在线，点右上角 + 输码配对"
+                     : "正在连接…")
                     .font(.subheadline)
                     .foregroundStyle(YangTheme.secondary)
                     .frame(maxWidth: .infinity)
@@ -258,7 +385,7 @@ struct RemoteView: View {
                         }
                         Button {
                             remarkTarget = device
-                            remarkText = remarks[device.id] ?? ""
+                            remarkText = remark(for: device) ?? ""
                         } label: { Label("备注", systemImage: "pencil") }
                         Button { sheet = .share(device) } label: {
                             Label("分享", systemImage: "square.and.arrow.up")
@@ -303,8 +430,17 @@ struct RemoteView: View {
             Button("保存") {
                 let text = remarkText.trimmingCharacters(
                     in: .whitespaces)
-                if text.isEmpty { remarks[device.id] = nil }
-                else { remarks[device.id] = text }
+                if text.isEmpty {
+                    // Clear the fallback key too, or the old
+                    // remark resurrects through it.
+                    remarks[device.id] = nil
+                    remarks[device.name] = nil
+                } else {
+                    remarks[device.id] = text
+                    if remarks[device.name] != nil {
+                        remarks[device.name] = text
+                    }
+                }
                 UserDefaults.standard.set(
                     remarks, forKey: "yang-device-remarks")
             }
@@ -321,20 +457,14 @@ struct RemoteView: View {
                                              style: .continuous))
     }
 
-    /// Quiet LAN marker in the subtitle line (a capsule badge
-    /// crowded the device name); tapping connects directly.
-    private var lanMark: some View {
-        Text("局域网")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(YangTheme.accent)
-    }
-
     /// Direct connection entry shared by both card kinds: Android
     /// goes straight in (ticket + consent, relay fallback), Windows
     /// asks for its access code first (may be empty).
-    private func connectDirect(_ device: LANManager.Device) {
+    private func connectDirect(_ device: LANManager.Device,
+                               relayDeviceId: String? = nil) {
         if device.isAndroid {
-            session.connectLANAndroid(device)
+            session.connectLANAndroid(
+                device, relayDeviceId: relayDeviceId)
         } else {
             lanTarget = device
         }
@@ -346,7 +476,7 @@ struct RemoteView: View {
             deviceIcon(device.kind == "android" ? "iphone" : "display")
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text(remarks[device.id]
+                    Text(remark(for: device)
                          ?? DeviceName.pretty(device.name))
                         .font(.headline)
                         .foregroundStyle(YangTheme.text)
@@ -375,7 +505,7 @@ struct RemoteView: View {
         .onTapGesture {
             YangAPI.haptic()
             if let direct {
-                connectDirect(direct)
+                connectDirect(direct, relayDeviceId: device.id)
             } else {
                 session.connect(to: device)
             }
@@ -394,7 +524,8 @@ struct RemoteView: View {
                 deviceIcon(device.isAndroid ? "iphone" : "display")
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text(DeviceName.pretty(device.name))
+                        Text(remark(for: device)
+                             ?? DeviceName.pretty(device.name))
                             .font(.headline)
                             .foregroundStyle(YangTheme.text)
                             .lineLimit(1)
@@ -404,13 +535,12 @@ struct RemoteView: View {
                             .fill(YangTheme.accent)
                             .frame(width: 7, height: 7)
                         Text((device.isAndroid
-                              ? "安卓 · 局域网 · ADB"
+                              ? "安卓 · ADB直连 · 同局域网"
                               : "Windows · 局域网直连")
                              + " · " + device.host)
                             .font(.caption)
                             .foregroundStyle(YangTheme.secondary)
                             .lineLimit(1)
-                        lanMark
                     }
                 }
                 Spacer()
@@ -425,10 +555,15 @@ struct RemoteView: View {
         .yangGlassID("lan-" + device.id, in: glassNamespace)
     }
 
-    /// LAN-discovered twin of a relay device: device_id in its
-    /// Bonjour TXT record first; if that id is stale/missing,
-    /// fall back to a unique kind+name match so the same machine
-    /// never appears as two cards (LAN + relay).
+    /// LAN-discovered twin of a relay device — recognition
+    /// prefers the ADB channel: a matched Android is one
+    /// card that connects ADB-direct on this LAN, never a
+    /// second relay （无障碍） card for the same phone.
+    /// Match order: device_id in the Bonjour TXT record;
+    /// a unique kind+name pair; finally, for Android, a
+    /// unique relay Android + unique LAN Android are the
+    /// same phone even when id and name both drifted
+    /// (re-registration / model-vs-remark naming).
     private func lanMatch(
         for device: RemoteSession.Device
     ) -> LANManager.Device? {
@@ -442,27 +577,39 @@ struct RemoteView: View {
                 && $0.name.trimmingCharacters(
                     in: .whitespaces).lowercased() == name
         }
-        guard relayTwins.count == 1 else { return nil }
         let lanTwins = lan.discovered.filter {
             $0.kind == device.kind
                 && $0.name.trimmingCharacters(
                     in: .whitespaces).lowercased() == name
         }
-        return lanTwins.count == 1 ? lanTwins.first : nil
+        if relayTwins.count == 1, lanTwins.count == 1 {
+            return lanTwins.first
+        }
+        guard device.kind == "android" else { return nil }
+        let relayAndroids = session.devices.filter {
+            $0.kind == "android"
+        }
+        let lanAndroids = lan.discovered.filter { $0.isAndroid }
+        guard relayAndroids.count == 1,
+              relayAndroids.first?.id == device.id,
+              lanAndroids.count == 1
+        else { return nil }
+        return lanAndroids.first
     }
 
     private func deviceSubtitle(
         _ device: RemoteSession.Device,
         direct: Bool) -> String {
-        // Live channel: LAN = ADB direct for Android,
-        // off-LAN = 无障碍 through the relay (still
-        // controllable). Windows: 直连 / 中转.
+        // Live channel, labelled by what actually carries
+        // control: same-LAN Android = ADB direct (preferred),
+        // off-LAN Android = 无障碍 over the relay; Windows =
+        // 局域网直连 / 中继.
         let channel: String
         if device.kind == "android" {
-            channel = direct ? "局域网 · ADB"
-                             : "非局域网 · 无障碍"
+            channel = direct ? "ADB直连 · 同局域网"
+                             : "无障碍 · 中继"
         } else {
-            channel = direct ? "局域网直连" : "服务器中转"
+            channel = direct ? "局域网直连" : "中继"
         }
         var parts = [device.kindLabel, channel,
                      device.stateLabel]
@@ -566,6 +713,145 @@ struct RemoteView: View {
     }
 }
 
+// MARK: - Code pairing sheet
+
+/// Four-digit code pairing (5.5), opened from the remote
+/// page's + button: code + optional remark, Face ID inside
+/// `onSubmit`, inline error so a wrong/expired code can be
+/// corrected without retyping the remark.
+private struct PairCodeSheet: View {
+    /// Returns nil on success, else the error to show inline.
+    var onSubmit: (String, String) async -> String?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var code = ""
+    @State private var remark = ""
+    @State private var busy = false
+    @State private var errorText: String?
+    @FocusState private var codeFocused: Bool
+
+    var body: some View {
+        ZStack {
+            YangBackground()
+            VStack(spacing: 14) {
+                header
+                card
+                Button {
+                    submit()
+                } label: {
+                    Text(busy ? "配对中…" : "面容验证并配对")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .disabled(busy || code.count != 4)
+                .opacity(code.count == 4 && !busy ? 1 : 0.55)
+                .yangGlassButton(prominent: true)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, YangLayout.margin)
+            .padding(.top, 18)
+            .padding(.bottom, 20)
+            .frame(maxWidth: 900)
+            .frame(maxWidth: .infinity)
+        }
+        .foregroundStyle(YangTheme.text)
+        .tint(YangTheme.accent)
+        .presentationDetents([.height(392)])
+        .presentationDragIndicator(.visible)
+        .onAppear {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.35) {
+                codeFocused = true
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "link")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(YangTheme.accent)
+                .frame(width: 48, height: 48)
+                .glassCard(radius: 16)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("输码配对")
+                    .font(.title3.weight(.bold))
+                Text("四位配对码 · 面容验证")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(YangTheme.secondary)
+            }
+            Spacer()
+            Button("取消") { dismiss() }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(YangTheme.text)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .glassCapsule()
+                .buttonStyle(.plain)
+                .disabled(busy)
+        }
+    }
+
+    private var card: some View {
+        VStack(spacing: 12) {
+            TextField("四位配对码", text: $code)
+                .keyboardType(.numberPad)
+                .font(.system(size: 30, weight: .semibold,
+                              design: .monospaced))
+                .multilineTextAlignment(.center)
+                .focused($codeFocused)
+                .onChange(of: code) { value in
+                    let digits = value.filter {
+                        "0123456789".contains($0)
+                    }
+                    let clipped = String(digits.prefix(4))
+                    if clipped != value { code = clipped }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .glassCard(radius: YangLayout.radiusRow)
+            TextField("备注（可选）", text: $remark)
+                .font(.subheadline)
+                .submitLabel(.done)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .glassCard(radius: YangLayout.radiusRow)
+            Text("输入设备上显示的四位配对码；备注会显示在设备列表。")
+                .font(.caption)
+                .foregroundStyle(YangTheme.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let errorText {
+                Text(errorText)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+            }
+        }
+        .padding(16)
+        .glassCard(radius: YangLayout.radiusCard)
+    }
+
+    private func submit() {
+        guard code.count == 4, !busy else { return }
+        busy = true
+        errorText = nil
+        let code = code
+        let remark = remark.trimmingCharacters(
+            in: .whitespaces)
+        Task {
+            let error = await onSubmit(code, remark)
+            busy = false
+            if let error {
+                errorText = error
+            } else {
+                dismiss()
+            }
+        }
+    }
+}
+
 // MARK: - Viewer
 
 /// Frame viewer, mouse mode only (2026-12-17, like Microsoft
@@ -593,11 +879,13 @@ private struct RemoteViewer: View {
     var toast: ToastCenter
 
     @State private var showSideChrome = false
-    /// Fullscreen: picture fills the whole display,
-    /// status bar hidden, rail collected to the side
-    /// edge (swipe in to show, swipe back / timeout to
-    /// collect). Normal mode keeps the picture below the
-    /// status bar, anchored low, as large as fits.
+    /// Fullscreen: picture aspect-FILLs the whole
+    /// physical display (centred crop, no top/bottom
+    /// blank), status bar hidden, controls collected
+    /// to the side edge (tap/swipe the handle to slide
+    /// them in, swipe back / timeout to collect).
+    /// Normal mode aspect-FITs below the status bar,
+    /// anchored low, whole picture, never cropped.
     @State private var isFullscreen = false
     @State private var wakeSentFor: String?
     @State private var sideChromeHideTask: Task<Void, Never>?
@@ -665,7 +953,21 @@ private struct RemoteViewer: View {
             // rail collects to the edge and the picture
             // fills the display.
             HStack(spacing: isFullscreen ? 0 : 6) {
+                // Only the picture ignores the container
+                // safe area: bottom edge in normal mode
+                // (the old bottom blank moves to the top
+                // blank, where the latency strip lives),
+                // every edge in fullscreen so the fill
+                // reaches the physical display. Chrome /
+                // rail keep the safe area, so no control
+                // sits under the island or home indicator.
+                // `.container` only, never `.keyboard`:
+                // with the keyboard up the picture refits
+                // above it instead of hiding behind it.
                 screen
+                    .ignoresSafeArea(
+                        .container,
+                        edges: isFullscreen ? .all : .bottom)
                 if connectingIsAndroid, !isFullscreen {
                     androidRail.frame(width: 48)
                 }
@@ -677,6 +979,9 @@ private struct RemoteViewer: View {
                     if !connectingIsAndroid {
                         topCapsule.padding(.top, 6)
                     }
+                    latencyStrip
+                        .padding(.horizontal, 8)
+                        .padding(.top, 6)
                 }
                 Spacer(minLength: 0)
                 if showKeyboard {
@@ -691,16 +996,28 @@ private struct RemoteViewer: View {
                 sideChrome.zIndex(3)
             }
         }
-        // Normal mode: below the status bar, anchored low,
-        // as large as fits, no black bars. Fullscreen:
-        // edge to edge, status bar hidden.
+        // The ZStack itself never ignores the safe area:
+        // only `screen` does (above), so the top chrome,
+        // side handle and slide-in rail/panel always lay
+        // out inside it. Expanding the whole stack used
+        // to push chrome under the island / home
+        // indicator and, with the shell's `.clipped()`,
+        // cut the picture at the safe-area bounds.
         .padding(.top, isFullscreen ? 0 : 2)
-        .padding(.bottom, isFullscreen ? 0 : 8)
-        .ignoresSafeArea(isFullscreen ? .all : [],
-                         edges: .all)
         .statusBarHidden(isFullscreen)
         .animation(YangMotion.spring, value: isFullscreen)
+        .onChange(of: isFullscreen) { fullscreen in
+            // The shell hides the status bar from this;
+            // zoom resets so a stale offset can never
+            // leave a blank edge in the fullscreen fill
+            // (or an off-centre picture back in fit).
+            RemoteFullscreenState.shared.isFullscreen =
+                fullscreen
+            zoomScale = 1
+            zoomOffset = .zero
+        }
         .onDisappear {
+            RemoteFullscreenState.shared.isFullscreen = false
             sideChromeHideTask?.cancel()
             // Never leave the Windows button held down
             // because the viewer went away mid-drag.
@@ -799,9 +1116,10 @@ private struct RemoteViewer: View {
     /// Android: magnify / unlock -- home lives in the bottom
     /// capsule only. Windows: magnify / Windows key (2x2
     /// window grid) / keyboard.
-    /// One top row: online dot + channel + resolution +
-    /// fps/latency on the left, red double-circle
-    /// disconnect at the top-right.
+    /// One top row: online dot + channel + resolution on
+    /// the left, red double-circle disconnect at the
+    /// top-right. fps/latency live in the latency strip
+    /// below, in the top blank.
     private var topStatusRow: some View {
         HStack(spacing: 8) {
             HStack(spacing: 6) {
@@ -822,14 +1140,6 @@ private struct RemoteViewer: View {
                             remoteInk.opacity(0.65))
                         .monospacedDigit()
                 }
-                if !session.statsText.isEmpty {
-                    Text(session.statsText)
-                        .font(.caption)
-                        .foregroundStyle(
-                            remoteInk.opacity(0.65))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                }
             }
             .foregroundStyle(remoteInk)
             .padding(.horizontal, 12)
@@ -841,6 +1151,37 @@ private struct RemoteViewer: View {
         }
     }
 
+    /// Latency strip in the top blank, under the status
+    /// row / top capsule: fps · bitrate · 延迟 in full,
+    /// left-aligned so it never meets the disconnect
+    /// button or the side handle. Placeholder until the
+    /// first ping/frame stats land, so the strip's height
+    /// (and the picture below it) never jumps.
+    private var latencyStrip: some View {
+        HStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "timer")
+                    .font(.caption.weight(.semibold))
+                Text(session.statsText.isEmpty
+                     ? "延迟测量中…"
+                     : session.statsText)
+                    .font(.caption)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            .foregroundStyle(remoteInk.opacity(0.75))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(remoteGlass(Capsule(
+                style: .continuous)))
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(session.statsText.isEmpty
+                            ? "延迟测量中"
+                            : session.statsText)
+    }
+
     /// Live control channel. Android on LAN = ADB direct;
     /// off LAN (cellular included) = 无障碍 through the
     /// relay, still fully controllable. The session mode
@@ -850,12 +1191,12 @@ private struct RemoteViewer: View {
         if connectingIsAndroid {
             if device != nil {
                 return session.mode == .lan
-                    ? "局域网 · ADB" : "非局域网 · 无障碍"
+                    ? "ADB直连 · 同局域网" : "无障碍 · 中继"
             }
             return LANManager.shared.androidChannelText
         }
         return session.mode == .lan
-            ? "局域网直连" : "服务器中转"
+            ? "局域网直连" : "中继"
     }
 
     /// Red double-circle disconnect, top-right.
@@ -1482,11 +1823,26 @@ private struct RemoteViewer: View {
                 }
                 chromeButton(zoomScale > 1.01 ? "magnifyingglass.circle.fill" : "magnifyingglass", zoomScale > 1.01 ? "还原画面" : "放大画面") { toggleZoom(); scheduleSideChromeHide() }
             }
+            if isFullscreen {
+                // Windows fullscreen hides the top capsule
+                // (its fullscreen toggle with it), so the
+                // slide-in panel must carry the way out --
+                // disconnect used to be the only exit.
+                chromeButton(
+                    "arrow.down.right.and.arrow.up.left",
+                    "退出全屏") {
+                    withAnimation(YangMotion.spring) {
+                        isFullscreen = false
+                    }
+                    hideSideChrome()
+                }
+            }
             chromeButton("xmark", "断开", tint: .red) {
                 sideChromeHideTask?.cancel()
                 showSideChrome = false
                 showKeyboard = false
                 keyboardFocused = false
+                isFullscreen = false
                 session.disconnectViewer()
             }
         }
@@ -1569,9 +1925,10 @@ private struct RemoteViewer: View {
             let rect = fittedRect(in: geo.size)
             let display = displayRect(fitted: rect)
             ZStack {
-                // No black bars: the page backdrop shows
-                // where the picture does not reach, and the
-                // picture anchors low (fittedRect).
+                // No black bars: in normal mode the page
+                // backdrop shows in the top blank where
+                // the fit picture does not reach; in
+                // fullscreen the fill covers everything.
                 Color.clear
                 if let frame = session.frame {
                     Image(uiImage: frame)
@@ -1628,8 +1985,11 @@ private struct RemoteViewer: View {
                 RemoteGestureView(callbacks: gestureCallbacks(
                     fitted: rect, display: display))
             }
-            .clipShape(RoundedRectangle(cornerRadius: 18,
-                                        style: .continuous))
+            // Square clip to the viewport only (zoom
+            // overflow): a rounded clip cut the
+            // picture's corners, worst in fullscreen
+            // where it reaches the physical corners.
+            .clipped()
             .onAppear {
                 viewportSize = geo.size
                 fittedRectState = rect
@@ -1654,13 +2014,33 @@ private struct RemoteViewer: View {
               size.width > 0, size.height > 0 else {
             return CGRect(origin: .zero, size: size)
         }
+        if isFullscreen {
+            // Aspect-FILL, centred: the picture covers
+            // the whole display with no blank on any
+            // side; the overflow on the long axis is
+            // cropped symmetrically by `.clipped()`.
+            // `size` here is the physical display (the
+            // screen ignores the container safe area),
+            // minus the keyboard when it is up.
+            let scale = max(size.width / imageSize.width,
+                            size.height / imageSize.height)
+            let filled = CGSize(
+                width: imageSize.width * scale,
+                height: imageSize.height * scale)
+            return CGRect(
+                x: (size.width - filled.width) / 2,
+                y: (size.height - filled.height) / 2,
+                width: filled.width, height: filled.height)
+        }
         let scale = min(size.width / imageSize.width,
                         size.height / imageSize.height)
         let fitted = CGSize(width: imageSize.width * scale,
                             height: imageSize.height * scale)
-        // Anchored low and as large as fits: leftover
-        // space collects at the top under the status row
-        // instead of splitting into top/bottom black bars.
+        // Anchored low and as large as fits (aspect-fit,
+        // never cropped): the picture's bottom edge is
+        // the display's bottom edge, and all leftover
+        // space collects in the top blank under the
+        // status row / latency strip.
         return CGRect(x: (size.width - fitted.width) / 2,
                       y: size.height - fitted.height,
                       width: fitted.width, height: fitted.height)
@@ -1912,17 +2292,26 @@ private struct RemoteViewer: View {
         let point = CGPoint(
             x: display.minX + cursorPos.x * display.width,
             y: display.minY + cursorPos.y * display.height)
+        // Keep the pointer inside the *visible* part:
+        // in fullscreen fill the fitted rect extends
+        // past the display, so its own edges are
+        // off-screen and would never trigger the pan.
+        let viewport = CGRect(origin: .zero,
+                              size: viewportSize)
+        let visible = viewport.isEmpty
+            ? fitted : fitted.intersection(viewport)
+        guard !visible.isNull, !visible.isEmpty else { return }
         var shift = CGSize.zero
         let inset: CGFloat = 48
-        if point.x < fitted.minX + inset {
-            shift.width = fitted.minX + inset - point.x
-        } else if point.x > fitted.maxX - inset {
-            shift.width = fitted.maxX - inset - point.x
+        if point.x < visible.minX + inset {
+            shift.width = visible.minX + inset - point.x
+        } else if point.x > visible.maxX - inset {
+            shift.width = visible.maxX - inset - point.x
         }
-        if point.y < fitted.minY + inset {
-            shift.height = fitted.minY + inset - point.y
-        } else if point.y > fitted.maxY - inset {
-            shift.height = fitted.maxY - inset - point.y
+        if point.y < visible.minY + inset {
+            shift.height = visible.minY + inset - point.y
+        } else if point.y > visible.maxY - inset {
+            shift.height = visible.maxY - inset - point.y
         }
         guard shift != .zero else { return }
         zoomOffset = clampedOffset(
@@ -2429,6 +2818,7 @@ struct AndroidControlSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var paired: Bool?
     @State private var pairedAt: Double = 0
+    @State private var pairLoadFailed = false
     @State private var pending: Bool?
     @State private var loadFailed = false
     @State private var appliedAtMs: Double = 0
@@ -2467,7 +2857,7 @@ struct AndroidControlSheet: View {
         }
         .foregroundStyle(YangTheme.text)
         .tint(YangTheme.accent)
-        .presentationDetents([.height(398)])
+        .presentationDetents([.height(420)])
         .presentationDragIndicator(.visible)
         .sheet(isPresented: $showSettings,
                onDismiss: { Task { await load() } }) {
@@ -2485,7 +2875,28 @@ struct AndroidControlSheet: View {
             .presentationDetents([.medium])
             .yangThemeScheme()
         }
-        .task { await load() }
+        .task {
+            // Keep the pairing state honest while the sheet
+            // is open (pairing may land via the + code entry
+            // or on the Android side meanwhile).
+            while !Task.isCancelled {
+                await load()
+                try? await Task.sleep(
+                    nanoseconds: 5_000_000_000)
+            }
+        }
+    }
+
+    /// Software pairing only — never "已连接", which would
+    /// claim a live link this status does not prove.
+    private var pairedHeaderText: String {
+        switch paired {
+        case .some(true): return "安卓软件已配对"
+        case .some(false): return "安卓软件未配对"
+        case .none:
+            return pairLoadFailed
+                ? "配对状态读取失败" : "配对状态读取中"
+        }
     }
 
     private var header: some View {
@@ -2501,9 +2912,12 @@ struct AndroidControlSheet: View {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(paired == true ? YangTheme.mintStrong
-                              : YangTheme.secondary.opacity(0.55))
+                              : paired == false
+                                  ? Color.red.opacity(0.75)
+                                  : YangTheme.secondary
+                                      .opacity(0.55))
                         .frame(width: 7, height: 7)
-                    Text(paired == true ? "已连接" : "等待配对")
+                    Text(pairedHeaderText)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(YangTheme.secondary)
                 }
@@ -2521,13 +2935,15 @@ struct AndroidControlSheet: View {
 
     private var statusCard: some View {
         VStack(spacing: 0) {
-            statusRow(icon: "link", title: "配对状态",
+            statusRow(icon: "link", title: "安卓软件配对",
                       value: paired == true
                         ? "已配对" + (pairedAt > 0
                             ? " · " + RemoteView.dateText(pairedAt) : "")
                         : paired == false
-                            ? "尚未配对，在安卓点「请求配对」"
-                            : loadFailed ? "读取失败" : "读取中…")
+                            ? "未配对，返回远程页点 + 输四位码"
+                            : pairLoadFailed
+                                ? "读取失败，稍后自动重试"
+                                : "读取中…")
             YangRowDivider(inset: 44)
             statusRow(icon: "checkmark.shield", title: "配置状态",
                       value: appliedText)
@@ -2610,9 +3026,9 @@ struct AndroidControlSheet: View {
     }
 
     private func load() async {
-        loadFailed = false
         if let config = try? await YangAPI.json(
             "/api/android/config", authorized: true) {
+            loadFailed = false
             pending = config["pending"] as? Bool
             appliedAtMs = (config["applied_at"] as? NSNumber)?
                 .doubleValue ?? 0
@@ -2626,13 +3042,19 @@ struct AndroidControlSheet: View {
             lockConfigured = secret["configured"] as? Bool
                 ?? secret["set"] as? Bool
         }
+        // Only an explicit Bool counts as the pairing state;
+        // a missing field or a failed read is 未知/读取失败，
+        // never silently 已配对 or an endless 读取中.
         if let object = try? await YangAPI.json(
-            "/api/devices/status", authorized: true) {
-            paired = object["android_paired"] as? Bool
+                "/api/devices/status", authorized: true),
+           let value = object["android_paired"] as? Bool {
+            paired = value
+            pairLoadFailed = false
             pairedAt = (object["android_at"] as? NSNumber)?
                 .doubleValue ?? 0
         } else {
-            loadFailed = true
+            paired = nil
+            pairLoadFailed = true
         }
     }
 }

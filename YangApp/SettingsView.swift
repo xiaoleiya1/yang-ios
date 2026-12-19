@@ -372,9 +372,7 @@ struct SettingsView: View {
             await probe("安卓通道", "/api/agent/status?limit=1",
                         authorized: true)
             lines.append("通道 · "
-                + LANManager.shared.androidChannelText
-                + (LANManager.shared.androidOnLAN
-                   ? "直连" : " · 中转可控"))
+                + LANManager.shared.androidChannelText)
             lines.append("定位 · " + locationStatus
                          + " · 通知 · " + notificationStatus
                          + " · 相册 · " + photoStatus)

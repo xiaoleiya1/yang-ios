@@ -154,6 +154,20 @@ final class RemoteSession: NSObject, ObservableObject {
         }
     }
 
+    /// Active device-list refresh (after code pairing):
+    /// re-hello on the live relay socket so the server
+    /// re-sends `devices`; reconnect only if it is down.
+    /// The LAN side needs nothing — Bonjour updates itself.
+    func refreshDevices() {
+        wantsRelay = true
+        guard mode == .relay else { return }
+        if task == nil {
+            openRelay()
+        } else {
+            send(["type": "hello"])
+        }
+    }
+
     func stop() {
         wantsRelay = false
         lanGeneration += 1
@@ -270,18 +284,27 @@ final class RemoteSession: NSObject, ObservableObject {
     /// Android direct: server ticket -> lan_hello -> device ->
     /// connect (consent) -> connected + frames. No password; the
     /// ticket proves the owner, consent stays on the phone.
-    func connectLANAndroid(_ device: LANManager.Device) {
+    /// `relayDeviceId`: the relay twin's id when this LAN
+    /// device was recognised as that relay device (the TXT
+    /// device_id may be stale/missing); it is what the relay
+    /// fallback connects to if the direct path fails.
+    func connectLANAndroid(_ device: LANManager.Device,
+                           relayDeviceId: String? = nil) {
+        // ADB direct is the preferred channel on the same LAN
+        // (speed first): fetch the ticket while the relay
+        // socket stays up, and only swap sockets once the
+        // ticket is in hand — a ticket failure then falls
+        // back to the relay list instantly instead of paying
+        // a full relay reconnect first.
         wantsRelay = true
-        closeSocket()
-        mode = .lan
         lanKind = "android"
-        lanDeviceId = device.deviceId
+        lanDeviceId = relayDeviceId ?? device.deviceId
         lanTicket = nil
         lanPhase = .fetchingTicket
         lanGeneration += 1
         let generation = lanGeneration
         connectingName = device.name
-        connectingHint = "正在局域网直连…"
+        connectingHint = "ADB直连 · 同局域网…"
         clearFrame()
         resetStats()
         armHandshakeTimer(generation: generation)
@@ -293,6 +316,8 @@ final class RemoteSession: NSObject, ObservableObject {
                 self.fallbackToRelay()
                 return
             }
+            self.closeSocket()
+            self.mode = .lan
             self.lanTicket = ticket
             self.lanPhase = .awaitingDevice
             self.open(URLRequest(url: url))
@@ -315,10 +340,10 @@ final class RemoteSession: NSObject, ObservableObject {
     private func armHandshakeTimer(generation: Int) {
         handshakeTimer?.cancel()
         handshakeTimer = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
             guard !Task.isCancelled, let self,
                   self.lanGeneration == generation,
-                  self.mode == .lan, self.lanKind == "android",
+                  self.lanKind == "android",
                   self.connected == nil,
                   self.lanPhase == .fetchingTicket
                     || self.lanPhase == .awaitingDevice
@@ -335,8 +360,14 @@ final class RemoteSession: NSObject, ObservableObject {
         handshakeTimer?.cancel()
         handshakeTimer = nil
         waitTimer?.cancel()
-        closeSocket()
-        mode = .relay
+        // Ticket-stage failure: the relay socket was never
+        // swapped out, so fall back on it directly (speed)
+        // instead of reconnecting the relay from scratch.
+        let relayAlive = mode == .relay && task != nil
+        if !relayAlive {
+            closeSocket()
+            mode = .relay
+        }
         lanPhase = .idle
         lanTicket = nil
         connected = nil
@@ -348,17 +379,27 @@ final class RemoteSession: NSObject, ObservableObject {
             return
         }
         guard let deviceId = lanDeviceId, !deviceId.isEmpty else {
-            // No TXT device_id: cannot match the relay list.
+            // No device_id at all: cannot match the relay list.
             connectingName = nil
             connectingHint = nil
             message = "局域网直连失败，请重试"
-            openRelay()
+            if !relayAlive { openRelay() }
+            return
+        }
+        if relayAlive,
+           let match = devices.first(where: { $0.id == deviceId }) {
+            message = "ADB直连失败，已切换无障碍 · 中继"
+            connect(to: match)
             return
         }
         pendingFallbackId = deviceId
-        connectingHint = "直连失败，正在通过服务器连接…"
-        message = "局域网直连失败，已切换服务器中转"
-        openRelay()
+        connectingHint = "直连失败，正在通过无障碍 · 中继连接…"
+        message = "ADB直连失败，已切换无障碍 · 中继"
+        if relayAlive {
+            send(["type": "hello"])
+        } else {
+            openRelay()
+        }
         fallbackTimer?.cancel()
         fallbackTimer = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 10_000_000_000)

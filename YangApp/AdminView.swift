@@ -371,7 +371,7 @@ struct AdminView: View {
         ("system", "系统", "gearshape.fill"),
         ("server", "服务器", "server.rack"),
         ("first", "First 消息", "sparkles"),
-        ("pair", "配对请求", "link"),
+        ("pair", "设备配对", "link"),
     ]
 
     private var pushGroup: some View {

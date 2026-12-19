@@ -81,7 +81,9 @@ final class FirstStatusStore: ObservableObject {
     @Published private(set) var loaded = false
     @Published private(set) var failed = false
     @Published private(set) var wsConnected = false
-    @Published private(set) var androidPaired = true
+    /// nil = server has not said yet; never default to paired,
+    /// or the capsule claims a pairing that may not exist.
+    @Published private(set) var androidPaired: Bool?
     @Published private(set) var current: Item?
 
     var busy: Bool { current != nil }
@@ -92,8 +94,12 @@ final class FirstStatusStore: ObservableObject {
         if let current { return current.title }
         if failed { return "状态读取失败" }
         if !loaded { return "读取中…" }
-        if !androidPaired { return "安卓尚未配对" }
-        return wsConnected ? "空闲 · 安卓在线" : "空闲 · 安卓未连接"
+        if androidPaired == false {
+            return "安卓软件未配对 · 去远程页点 + 输码"
+        }
+        if wsConnected { return "空闲 · 安卓在线" }
+        return androidPaired == true
+            ? "空闲 · 安卓未连接" : "安卓配对状态未知"
     }
 
     private var task: Task<Void, Never>?
@@ -147,8 +153,9 @@ final class FirstStatusStore: ObservableObject {
         failures = 0
         let ws = status.wsConnected == true
         if wsConnected != ws { wsConnected = ws }
-        let paired = status.androidPaired != false
-        if androidPaired != paired { androidPaired = paired }
+        if androidPaired != status.androidPaired {
+            androidPaired = status.androidPaired
+        }
         let next = status.busy == true ? status.current : nil
         // Title too: the same command's detail changes as
         // it progresses, and id/status alone froze the line.

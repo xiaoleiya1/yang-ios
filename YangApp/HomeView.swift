@@ -228,7 +228,7 @@ struct HomeView: View {
                 Image(systemName: "iphone.gen3.radiowaves.left.and.right")
                     .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(YangTheme.accent)
-                Text("安卓未配对")
+                Text("安卓未配对 · 点按去远程页输码配对")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(YangTheme.text)
                 Spacer(minLength: 0)
@@ -680,8 +680,6 @@ struct HomeView: View {
                 Spacer(minLength: 0)
                 Text(store.android?.online == true
                      ? "\(lan.androidChannelText)"
-                       + (lan.androidOnLAN
-                          ? "直连" : " · 中转可控")
                        + " · ↓ \(Self.rateText(store.android?.rxBps)) · ↑ \(Self.rateText(store.android?.txBps))"
                      : "超过 3 分钟未上报，点开查看")
                     .font(.caption)
@@ -963,9 +961,7 @@ struct HomeView: View {
                               store.android?.displayModel ?? "备用机")
                     detailRow(lan.androidOnLAN ? "wifi" : "antenna.radiowaves.left.and.right",
                               "控制通道",
-                              lan.androidOnLAN
-                                  ? "局域网 · ADB 直连"
-                                  : "非局域网 · 无障碍（中转可控）")
+                              lan.androidChannelText)
                     detailRow("battery.75", "电池",
                               (store.android?.battery.map {
                                   "\($0)%" } ?? "--")
@@ -1840,7 +1836,7 @@ struct NotificationsView: View {
     private var pairingText: String {
         switch store.androidPaired {
         case .some(true): return "已配对 · 安卓通知转发中"
-        case .some(false): return "未配对 · 点按去配对"
+        case .some(false): return "未配对 · 去远程页点 + 输码配对"
         case .none: return "配对状态读取中"
         }
     }

@@ -404,6 +404,18 @@ final class HomeStore: ObservableObject {
                 self?.startLocation()
             }
         }
+        // Code pairing succeeded on the remote page: flip the
+        // pairing state now and confirm with the server, so
+        // home never keeps showing 未配对 until the next poll.
+        NotificationCenter.default.addObserver(
+            forName: .yangAndroidPaired,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if androidPaired != true { androidPaired = true }
+                fetchDevices()
+            }
+        }
     }
 
     func refreshAll() {
